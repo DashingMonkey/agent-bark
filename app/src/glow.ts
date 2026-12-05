@@ -85,21 +85,24 @@ const WIDTH_REF_HEIGHT = 1080;
 let boundSides: "top" | "all" | undefined;
 
 /**
- * 流光线宽 = payload.width × (本屏逻辑高度 / 1080)。
+ * 流光线宽 = payload.width × (本屏逻辑高度 / 1080)，按物理像素（1 / dpr）取整对齐。
  *
  * 每块屏一个窗口、各算各的：4K 上细线等比变粗，与屏高保持同一比例；混合
- * 分辨率的多屏各自成立。DPI 缩放不用另算——逻辑高度里已经体现了（150% 屏的
- * innerHeight 是物理高 ÷ 1.5）。取整到整数逻辑 px，避免半像素糊线。
+ * 分辨率的多屏各自成立。按物理像素取整同时解决两端痛点：
+ * - macOS Retina（2×）：允许落到半点（如 MBP 14″ 的 3.5pt = 7 物理像素）；
+ * - Windows 125% / 150%：不再把奇数逻辑 px 渲染成 1.5 物理像素的糊线。
  *
  * 参考高度的口径按「位置」分两档：四周窗口盖满整屏，innerHeight 就是屏高
- * （含 rect_of 底边外扩的那 1px，现状口径不变）；「顶部」的窗口只有 150px
+ * （含 rect_of 底边外扩的那 1px，现状口径不变）；「顶部」的窗口只有 90px
  * 条带高，innerHeight 不能用，改取 window.screen.height（= 该屏逻辑高度）。
  * 因此本函数必须在 render 里 dataset.sides 写好之后调用。
  */
 function applyWidth(p: GlowPayload) {
   const refH =
     root.dataset.sides === "top" ? window.screen.height || window.innerHeight : window.innerHeight;
-  const w = Math.max(1, Math.round((p.width * refH) / WIDTH_REF_HEIGHT));
+  const dpr = window.devicePixelRatio || 1;
+  const raw = (p.width * refH) / WIDTH_REF_HEIGHT;
+  const w = Math.max(1 / dpr, Math.round(raw * dpr) / dpr);
   root.style.setProperty("--w", `${w}px`);
 }
 
@@ -197,7 +200,9 @@ function playRain(ms: number, rgb: string) {
   const fs = Math.max(11, (17 * Math.sqrt(u * 2.2)) | 0);
   const cw = fs * 1.1;
   const cols = Math.ceil(W / cw);
-  ctx.font = `bold ${fs}px Consolas, "Courier New", monospace`;
+  // macOS 优先命中 SF Mono / Menlo（避免缺 Consolas 时退化成衬线 Courier New Bold），
+  // Windows 仍命中 Consolas
+  ctx.font = `bold ${fs}px "SF Mono", Menlo, Consolas, "Courier New", monospace`;
   ctx.textBaseline = "top";
 
   const GLYPHS = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓ0123456789ABCDEF";

@@ -9,21 +9,22 @@
         屏幕光效覆盖层。两层内容：
 
         1) 边缘光效（常驻）——由 --effect 选表现，--edge 控显隐：
-           · breathing  呼吸：无细线，单层辉光坡（外缘最实、向内渐隐）明暗
-                        呼吸；失败态例外：换成心跳双脉冲（见「状态节奏差异」段）
-           · comet      流光：整圈细线常亮打底（宽度随屏高缩放），一道高光沿线
-                        流动（首尾相连）；非运行态整线加亮并按状态呼吸。
-                         拖尾渐变 smoothstep 12 段细描 + 噪点抖动（.grain），
-                         根治细线上的色彩断层（见 .spin 注释）；光带内缘再贴一根 1px
-                         深色发丝描边（.inner-edge，最低档），浅底读形靠它
-           两种灯效的颜色层下面都垫一层**静态暗晕**（.b-halo / .shadow：黑
-           inset 阶梯，不参与任何动画）：浅色桌面上锚定呼吸最暗相位与 45% 整
-           线的可见度（白亮头也靠它衬托），深色桌面上黑上叠黑不可感知——背景
-           无关，无需检测桌面明暗。参数经 doc/glow-edge-compare.html 浅色桌面
-           肉眼校过。
+           · breathing  呼吸：柔和辉光坡（外缘最实、向内渐隐，坡深减半不压菜单栏/标题栏）
+                        + 贴边细实线芯（不参与常规呼吸，浅底锚定清晰边界）；
+                        失败态例外：整组换成心跳双脉冲（见「状态节奏差异」段）
+           · comet      流光：整圈实色细线打底（72% 不透明，宽度按屏高与物理像素对齐），
+                        一道高光沿线流动（拖尾 1/3 圈、带色亮头、首尾相连）；
+                        非运行态整线加亮并按状态呼吸，失败态同样走心跳双脉冲。
+                        拖尾渐变 smoothstep 12 段细描 + 噪点抖动（.grain）根治色彩断层；
+                        光带下垫同色微晕（.cglow，深底立体）与按线宽缩放的静态暗晕
+                        （.shadow，浅底不发灰），内缘再贴一根发丝描边（.inner-edge，
+                        普通屏 1px / Retina 0.5px = 1 物理像素）
+           两种灯效都自带「实色芯 + 暗发丝/暗晕 + 色晕」三件套：浅底读形、深底读光，
+           背景无关，无需检测桌面明暗。
         2) 全屏特效（一次性）——每次颜色亮起时补放一次全屏特效（类型标记在
-           #burst 的 data-effect 上：fog=雾散（光雾从中心洇开）、
-           scan=HUD 扫描（水平亮线从顶扫到底））；
+           #burst 的 data-effect 上：fog=雾散（中心留空的光环向外推开，不糊工作区）、
+           scan=HUD 扫描（2px 实色亮线 + 下侧暗发丝 + 柔和尾迹从顶扫到底）、
+           rain=矩阵雨（canvas 字符雨））；
            颜色走独立通道 --burst-rgb（多会话并行时边缘与全屏可以不同色）。
 
         ## 配色与术语
@@ -57,20 +58,31 @@
         */
         --burst-rgb: 68, 147, 248;
         /*
-          流光细线宽度（首帧兜底，1080p 屏高基准）：与 glow.rs 的 GLOW_WIDTH 同步改；
-          payload 到达后由 glow.ts 的 applyWidth 按本屏高度等比缩放覆盖
-          （呼吸坡是纯渐变，不用线宽）。
-          初版 4px 用户实测「看不清」，且渐变色带在细线上最扎眼——线宽按比例
-          放大一档到 6px（×1.5），一个数的事，嫌粗嫌细改这里 + GLOW_WIDTH。
+          流光细线宽度（首帧兜底，1080p 屏高基准）：payload 到达后由 glow.ts 的
+          applyWidth 按本屏高度与物理像素（1 / dpr）对齐覆盖。
         */
-        --w: 6px;
-        --r: 14px;
+        --w: 4px;
+        /* 屏幕圆角：默认全平台 0px 直角（glow.rs 的 GLOW_RADIUS），预留顶/底独立变量 */
+        --r: 0px;
+        --rt: var(--r);
+        --rb: var(--r);
+        /* 内侧暗发丝宽度：普通屏 1px，Retina / 200% 屏自动缩成 0.5px（= 1 物理像素） */
+        --hair: 1px;
+        /* 呼吸贴边细实线芯宽度：1× 屏 2px、2×+ 屏 1.5px（均为整数物理像素） */
+        --bw: 2px;
         --op: 0.9;
         /* 灯效速度倍率：1 = 参考稿的原始节奏（由 Rust 侧下发，观感已写死） */
         --speed: 1;
         /* 辉光强度倍率：控制内辉光「往里渗」的范围（由 Rust 侧下发，观感已写死） */
         --glow: 1;
         --burst: 3000ms;
+      }
+
+      @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
+        :root {
+          --hair: 0.5px;
+          --bw: 1.5px;
+        }
       }
 
       * {
@@ -156,35 +168,35 @@
         渲染路径与旧版逐字节一致。各层的基态定义见下面对应小节。
       */
       /*
-        呼吸的辉光坡（顶部）：元素向左右各伸出窗口 300px、向下伸到 600px——
-        inset 阴影就只剩**顶边**那一条坡落在窗口里（左右边的坡在窗外、底边的
-        坡远在窗外），衰减曲线与四周模式的顶边逐像素一致，一份 box-shadow
-        两种形态共用，不重写渐变。300 / 600 要盖过阴影的最深伸展
-        （100px 模糊 + 32px 扩散 × --glow；--glow 目前写死 1.00，
-        见 glow.rs 的 GLOW_INTENSITY_CSS，强度若开放成可调，这两个值要跟着缩放）。
+        呼吸的辉光坡（顶部）：只作用在 .b-halo / .b-glow 两层 inset 阴影上——
+        元素向左右各伸出窗口 300px、向下伸到 600px，inset 阴影就只剩**顶边**那
+        一条坡落在窗口里（左右/底边坡都在窗外），衰减曲线与四周模式的顶边逐像素
+        一致。坡深减半后最大深度 54px + 16px = 70px（× --glow），远小于 300 / 600。
       */
-      #glow[data-sides="top"] .breathe i {
+      #glow[data-sides="top"] .breathe .b-halo,
+      #glow[data-sides="top"] .breathe .b-glow {
         inset: 0 -300px auto -300px;
         height: 600px;
         border-radius: 0;
       }
 
       /*
-        流光的暗晕（顶部）：同上面的伸展套路，只留顶边那圈暗底——.shadow 的
-        两段 inset 阶梯一字不改。白亮头在浅色壁纸上的可见度靠它（见 .shadow
-        的实测注释）。
+        流光的暗晕与色晕（顶部）：同上面的伸展套路，只留顶边那条坡——.shadow 与
+        .cglow 的 inset 阶梯一字不改。
       */
-      #glow[data-sides="top"] .comet .shadow {
+      #glow[data-sides="top"] .comet .shadow,
+      #glow[data-sides="top"] .comet .cglow {
         inset: 0 -300px auto -300px;
         height: 600px;
         border-radius: 0;
       }
 
       /*
-        横条几何：整线 / 高光槽 / 噪点三层同形（.ring 的 mask 环带只服务四周的
-        空心圈，横条本身就是「带」，padding / mask / 圆角全部归零）。
+        横条几何：流光的整线 / 高光槽 / 噪点，以及呼吸的贴边细实线芯（.b-core）
+        共用 .ring：四周是挖空环带，顶部直接变成贴顶水平条（padding / mask /
+        圆角全部归零，高度取各自作用域的 --w）。
       */
-      #glow[data-sides="top"] .comet .ring {
+      #glow[data-sides="top"] .ring {
         inset: 0 0 auto 0;
         height: var(--w);
         padding: 0;
@@ -194,40 +206,37 @@
       }
 
       /*
-        高光（顶部）：145vmax 的旋转 conic 换成 50vw 的水平渐变带平移。拖尾仍
-        是 smoothstep 12 段细描——conic 的角度直接换算成直线百分比
-        （180° 尾迹 = 50vw ≈ 线长的一半），亮头在行进方向的最前（带子右端）。
-        ::after 是同一条带的 -100vw 副本，与本体拼成**首尾相接**的循环（环形
-        版本的「尾迹绕过接缝」翻译成直线的「从右端绕回左端」），任意时刻线上
-        一半被亮头照到、一半是底线——与四周模式同一比例。
-        节奏同款：每圈 3200ms / var(--speed)，圈 = 一条线长（100vw），
-        任意一点每 3200ms 被亮头经过一次，与四周「每圈经过一次」同频。
-        只动 transform，与 .spin 的性能口径一致（见文件头「性能取舍」）。
+        高光（顶部）：145vmax 的旋转 conic 换成 34vw（约 1/3 屏宽）的水平渐变带
+        平移。拖尾仍是 smoothstep 12 段细描，峰值拉高到 0.9、亮头改为带主色的
+        高光（color-mix 50% 白）——相比旧版 50vw / 0.55 / 纯白头，方向感更强，
+        在浅色菜单栏上也不再隐形。
+        ::after 是同一条带的 -100vw 副本，与本体拼成**首尾相接**的循环。
+        节奏同款：每圈 3200ms / var(--speed)，只动 transform（零重绘）。
       */
       #glow[data-sides="top"] .comet .spin {
         left: 0;
         top: 0;
-        width: 50vw;
+        width: 34vw;
         height: var(--w);
         margin: 0;
         background: linear-gradient(
           to right,
           transparent 0%,
-          rgba(var(--rgb), 0.011) 7.6%,
-          rgba(var(--rgb), 0.043) 15.2%,
-          rgba(var(--rgb), 0.086) 22.8%,
-          rgba(var(--rgb), 0.143) 30.4%,
-          rgba(var(--rgb), 0.208) 37.9%,
-          rgba(var(--rgb), 0.275) 45.6%,
-          rgba(var(--rgb), 0.342) 53.2%,
-          rgba(var(--rgb), 0.407) 60.7%,
-          rgba(var(--rgb), 0.464) 68.3%,
-          rgba(var(--rgb), 0.509) 75.9%,
-          rgba(var(--rgb), 0.538) 83.5%,
-          rgba(var(--rgb), 0.55) 91.1%,
-          color-mix(in srgb, rgb(var(--rgb)) 45%, #fff) 95.3%,
-          #fff 99.7%,
-          #fff 100%
+          rgba(var(--rgb), 0.018) 7.6%,
+          rgba(var(--rgb), 0.067) 15.2%,
+          rgba(var(--rgb), 0.141) 22.8%,
+          rgba(var(--rgb), 0.233) 30.4%,
+          rgba(var(--rgb), 0.339) 38.0%,
+          rgba(var(--rgb), 0.450) 45.5%,
+          rgba(var(--rgb), 0.561) 53.1%,
+          rgba(var(--rgb), 0.667) 60.7%,
+          rgba(var(--rgb), 0.759) 68.3%,
+          rgba(var(--rgb), 0.833) 75.9%,
+          rgba(var(--rgb), 0.882) 83.5%,
+          rgba(var(--rgb), 0.900) 91.1%,
+          color-mix(in srgb, rgb(var(--rgb)) 80%, #fff) 95.3%,
+          color-mix(in srgb, rgb(var(--rgb)) 50%, #fff) 99.7%,
+          color-mix(in srgb, rgb(var(--rgb)) 50%, #fff) 100%
         );
         animation: glow-sweep calc(3200ms / var(--speed)) linear infinite;
       }
@@ -255,15 +264,15 @@
       }
 
       /*
-        内侧深色发丝（顶部）：横条版就是紧贴细线下方的一根 1px 暗线，
-        职责与四周版相同（浅底上把色线和内容隔开，深底不可感知）。
+        内侧深色发丝（顶部）：流光与呼吸的贴边细实线芯共用，紧贴光带下方一根
+        --hair 暗线（普通屏 1px、Retina 0.5px = 1 物理像素），浅底隔形、深底无感。
       */
-      #glow[data-sides="top"] .comet .inner-edge {
+      #glow[data-sides="top"] .inner-edge {
         inset: var(--w) 0 auto 0;
-        height: 1px;
+        height: var(--hair);
         border: none;
         border-radius: 0;
-        background: rgba(0, 0, 0, 0.6);
+        background: rgba(0, 0, 0, 0.5);
       }
 
       /*
@@ -273,33 +282,29 @@
         永远不会点亮。
       */
 
-      /* ==================== 呼吸（v3：无细线，单层辉光坡） ==================== */
+      /* ==================== 呼吸（v4：收窄辉光坡 + 贴边细实线芯） ==================== */
 
       /*
-        两层：静态暗晕 .b-halo（下）+ 呼吸的颜色坡 .b-glow（上）。
-        v2 的细边条（常驻描边 + 黑垫晕）已删，粗辉光条改为纯递减坡——四段
-        inset box-shadow 阶梯拼出「外缘最实、往内越来越透明」，没有硬边台阶。
-        丝滑三要点不变：只动 opacity（零重绘）；正弦近似缓动
-        cubic-bezier(0.37, 0, 0.63, 1) + alternate 让明暗两端速度为零（转身无顿挫）；
-        半程 2.4s / 全程 4.8s ≈ 平静呼吸，再快就像警示灯。
-
-        暗相位下限 0.55 是可见度的关键：细线时代的「常驻存在感」由它接棒——
-        低于这个值的时段余光基本感知不到灯还亮着（v2 实测结论），且颜色坡
-        没有边条兜底，整圈必须全程可见；浅色桌面上这个下限不够用，由底下
-        静态的 .b-halo 锚定（见它自己的注释）。
-
-        坡宽 ×2（用户拍板）：四段阶梯 6/16/30/50px → 12/32/60/100px，
-        暗晕同步 ×2（比例失衡会让最暗相位的锚定变弱）。inset 阴影无方向
-        偏移，四边等宽等透明度。代价是往里渗 100px，贴边内容被压对比的
-        范围翻倍（半透明渐变，不挡操作）。
+        四层：静态色调暗晕 .b-halo（底）+ 呼吸的颜色坡 .b-glow + 贴边细实线芯
+        .b-core + 内侧暗发丝 .inner-edge。
+        相比 v3（100px 模糊 + 32px 扩散 = 132px 坡深 + 纯黑三段暗晕）：
+        1) 坡深减半到 6/16/32/54px（最大深度 70px），顶部模式不再压住菜单栏和
+           窗口标题栏（glow.rs 的 GLOW_TOP_STRIP_H 同步从 150 降到 90）；
+        2) 暗晕改用主色压暗（color-mix 主色 30% + 黑），浅色桌面上带色调不发灰；
+        3) 贴边补一根细实线芯（--bw：1× 屏 2px / 2× 屏 1.5px）加发丝描边，
+           常规呼吸时恒亮锚定清晰边界，失败态随辉光坡一起心跳双脉冲。
+        丝滑要点不变：常驻层只动 opacity（零重绘）；正弦近似缓动 + alternate
+        半程 2.4s / 全程 4.8s。
       */
       .breathe {
         position: absolute;
         inset: 0;
-        border-radius: var(--r);
+        --w: var(--bw);
+        border-radius: var(--rt) var(--rt) var(--rb) var(--rb);
       }
 
-      .breathe i {
+      .breathe .b-halo,
+      .breathe .b-glow {
         position: absolute;
         inset: 0;
         border-radius: inherit;
@@ -307,29 +312,31 @@
       }
 
       /*
-        静态暗晕：颜色坡底下的黑晕垫层（半径对齐颜色坡的 12/32/60px 阶梯，
-        坡宽 ×2 后同步翻倍）。关键是它**不进 opacity 动画**——呼吸最暗的
-        相位正是它该发力的时候，跟着一起淡就只出了一半力。浅色桌面：最暗
-        相位边缘仍有暗边锚定「灯还亮着」，暗底还衬得色光更饱和；深色桌面：
-        黑上叠黑不可感知，等于零副作用。v2 细边条的黑垫晕承担过同一职责，
-        v3 去细线时一并删掉了，这层是它的接棒——但不再依附细线，也不随
-        呼吸起伏。纯静态层，零重绘。
+        静态色调暗晕：贴边 5px 轻暗底 + 18px 主色压暗过渡，不参与 opacity 动画，
+        纯静态零重绘。浅色桌面上不会读成脏灰，深色桌面无副作用。
       */
       .b-halo {
         box-shadow:
-          inset 0 0 calc(12px * var(--glow)) 0 rgba(0, 0, 0, 0.45),
-          inset 0 0 calc(32px * var(--glow)) 8px rgba(0, 0, 0, 0.28),
-          inset 0 0 calc(60px * var(--glow)) 20px rgba(0, 0, 0, 0.14);
+          inset 0 0 calc(5px * var(--glow)) 0 rgba(0, 0, 0, 0.32),
+          inset 0 0 calc(18px * var(--glow)) 4px
+            color-mix(in srgb, color-mix(in srgb, rgb(var(--rgb)) 30%, #000) 32%, transparent);
       }
 
       .b-glow {
         opacity: 0.55;
         box-shadow:
-          inset 0 0 calc(12px * var(--glow)) 0 rgba(var(--rgb), 0.92),
-          inset 0 0 calc(32px * var(--glow)) 6px rgba(var(--rgb), 0.62),
-          inset 0 0 calc(60px * var(--glow)) 16px rgba(var(--rgb), 0.38),
-          inset 0 0 calc(100px * var(--glow)) 32px rgba(var(--rgb), 0.16);
+          inset 0 0 calc(6px * var(--glow)) 0 rgba(var(--rgb), 0.9),
+          inset 0 0 calc(16px * var(--glow)) 3px rgba(var(--rgb), 0.6),
+          inset 0 0 calc(32px * var(--glow)) 8px rgba(var(--rgb), 0.34),
+          inset 0 0 calc(54px * var(--glow)) 16px rgba(var(--rgb), 0.14);
         animation: pl-glow calc(2400ms / var(--speed)) cubic-bezier(0.37, 0, 0.63, 1) infinite alternate;
+      }
+
+      /* 贴边细实线芯：常规呼吸常亮锚定浅底边界，失败态跟着心跳 */
+      .b-core {
+        background: var(--c);
+        opacity: 0.95;
+        transition: background-color 0.3s ease;
       }
 
       @keyframes pl-glow {
@@ -344,15 +351,15 @@
       /*
         ==================== 状态节奏差异 ====================
 
-        失败色（红）呼吸的暗相位会「洗」向等待色（橙）——两者色相只差约 22°，
-        都是低饱和暗色，单靠颜色在半亮相位分不开（用户实测）。解法是分节奏：
-        失败 = 心跳双脉冲（咚 12% - 咚 38% - 停 60%~），暗相位垫高到 0.5
-        让失败色全程不洗白；等待（橙）保持上面的慢呼吸不动。节奏差异连色弱
-        用户都能区分——灵动岛 / 路由器指示灯的标准做法。
+        失败色（红）与等待色（橙）色相只差约 22°，单靠颜色在半亮相位分不开。
+        解法是分节奏：失败 = 心跳双脉冲（咚 12% - 咚 38% - 停 60%~），呼吸与
+        流光两种边缘特效的失败态统一走这套双脉冲节奏，等待态保持慢呼吸不动。
+        节奏差异连色弱用户都能区分。
 
         data-state 由 glow.ts 从 Rust 侧下发；只在 failed 时覆盖动画。
       */
-      #glow[data-effect="breathing"][data-state="failed"] .b-glow {
+      #glow[data-effect="breathing"][data-state="failed"] .b-glow,
+      #glow[data-effect="breathing"][data-state="failed"] .b-core {
         animation: pl-glow-failed calc(1600ms / var(--speed)) cubic-bezier(0.37, 0, 0.63, 1) infinite;
       }
 
@@ -380,7 +387,7 @@
       .ring {
         position: absolute;
         inset: 0;
-        border-radius: var(--r);
+        border-radius: var(--rt) var(--rt) var(--rb) var(--rb);
         padding: var(--w);
         /* 只保留 padding 那一条：content-box 与整块做 exclude，即「整块挖掉内容区」 */
         -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -390,40 +397,36 @@
       }
 
       /*
-        静态暗晕：整线与高光底下的黑晕垫层（与 .b-halo 同一职责，流光版）。
-        不用 mask 环带而用整块 inset box-shadow——软边自然（硬边环带在浅色上
-        会读成一条黑杠）。白亮头（#fff）在浅色壁纸上原本隐形，靠这圈暗底
-        衬托回来；深色桌面黑上叠黑不可感知。不参与任何状态动画，纯静态零重绘。
-
-        参数教训（实测两轮得出）：inset 阴影的模糊高斯跨在阴影边界两侧，**名义
-        alpha 在最边缘只兑现约一半**——首版 8px/0.3 与二版 5px/0.5 的边缘压暗
-        几乎没差（亮度 159 → 160，等于白改）。要真的压暗边缘，得用 spread 把
-        实心核推进到边线底下：第一段 1px spread 让 0.65 的名义值在色线
-        中心兑现 ~0.45，1080p 基准下整线外缘 ~142 亮度（背景 238；比呼吸最暗
-        相位的 156 略深——流光的白头要靠更深的底才跳得出来）；第二段负责
-        4~14px 的羽化过渡。
-        线宽 4→6px 后这两段按 ×1.5 同比放大（6px/2px、21px/6px），压暗比例
-        与线宽的相对关系不变。
+        静态暗晕：按线宽 --w 等比缩放的轻量黑晕垫层（旧版固定 6px/21px 在 macOS
+        3.5~5pt 细线上会把菜单栏顶部 2/3 压灰）。整线提实到 72% + 亮头不再用纯白
+        之后，暗晕只需轻托（.42 / .14）就能在浅色背景保住清晰轮廓，且不发粗。
+        纯静态零重绘，深色桌面黑上叠黑无副作用。
       */
       .shadow {
         position: absolute;
         inset: 0;
-        border-radius: var(--r);
+        border-radius: var(--rt) var(--rt) var(--rb) var(--rb);
         box-shadow:
-          inset 0 0 6px 2px rgba(0, 0, 0, 0.65),
-          inset 0 0 21px 6px rgba(0, 0, 0, 0.25);
+          inset 0 0 calc(var(--w) * 0.9) calc(var(--w) * 0.15) rgba(0, 0, 0, 0.42),
+          inset 0 0 calc(var(--w) * 3) calc(var(--w) * 0.5) rgba(0, 0, 0, 0.14);
+      }
+
+      /* 同色微晕：深色桌面读光靠它，四周圆角屏上也能把拐角视觉连起来；静态阴影，仅 waiting/failed 动 opacity */
+      .cglow {
+        position: absolute;
+        inset: 0;
+        border-radius: var(--rt) var(--rt) var(--rb) var(--rb);
+        box-shadow: inset 0 0 calc(var(--w) * 3 + 6px) calc(var(--w) * 0.4) rgba(var(--rgb), 0.34);
       }
 
       /*
-        整线打底：首尾相连的常亮细线（宽度 = --w，Rust 侧按 1080p 基准下发、
-        glow.ts 按本屏高度等比缩放）。
-        running 态半亮（0.45），高光沿线流动时始终看得出线；非运行态加亮到
-        0.55 并按状态呼吸（见下方状态规则）。浅色桌面上 45% 细线的对比度由
-        底下静态的 .shadow 撑——拉高透明度反而会吃掉高光与整线的对比度。
+        整线打底：首尾相连的常亮细线（宽度 = --w，由 glow.ts 按屏高与物理像素对齐）。
+        running 态 72% 实色（细而实，不再灰蒙蒙靠黑晕撑）；高光叠在上面依然有清晰
+        明暗反差。非运行态由 .core 整圈填满主色并按状态呼吸/心跳。
       */
       .base {
         background: var(--c);
-        opacity: 0.45;
+        opacity: 0.72;
         transition: opacity 0.3s ease, background-color 0.3s ease;
       }
 
@@ -436,18 +439,11 @@
         高光本体。145vmax ≈ 视口对角线（≤ √2·vmax ≈ 1.414vmax），
         保证旋转到任意角度都能铺满整个视口，四角不会漏。
 
-        尾根 180deg = 尾迹 180° ≈ 周长的一半；尾部峰值用 0.55 半透明主色
-        而不是不透明——高光是「叠加」在整线上的，流动全程底下都看得出线，
-        亮头是唯一的纯白。
+        尾根 237.6deg = 尾迹 122.4°（约 1/3 圈），相比旧版半圈方向感更强；
+        尾部峰值 0.9，亮头用带主色的 50% 白（不再用纯白，浅色背景不隐形）。
 
         ## 拖尾渐变必须是 smoothstep 多段细描（色彩断层的根治）
-        早先两站直达（transparent → 0.55 主色）写法的插值本身是线性的，但
-        绘制落回 8bit 时，长缓坡被量化成一条条等亮度弧带——细线上看得清
-        楚楚的「色彩断层」（用户实测）。解法两层：
-        1) 12 段 smoothstep 采样：台阶宽度打散成两头窄、中间宽的非均匀
-           分布，视觉上连成一条丝滑的坡；
-        2) .grain 噪点抖动层（见下）：把残余的 1~2 LSB 量化差打散成看
-           不见的颗粒。两者合起来才是「丝滑渐变」，少任何一层都还能看出条纹。
+        12 段 smoothstep 采样 + .grain 噪点抖动层一起根治 8-bit 量化条纹。
       */
       .spin {
         position: absolute;
@@ -456,25 +452,25 @@
         width: 145vmax;
         height: 145vmax;
         margin: -72.5vmax 0 0 -72.5vmax;
-        /* 亮头在 360°（= 0°）处，尾巴朝逆时针方向拖出半圈 */
+        /* 亮头在 360°（= 0°）处，尾巴朝逆时针方向拖出约 1/3 圈 */
         background: conic-gradient(
           from 0deg,
           transparent 0deg,
-          transparent 180deg,
-          rgba(var(--rgb), 0.011) 193.7deg,
-          rgba(var(--rgb), 0.043) 207.3deg,
-          rgba(var(--rgb), 0.086) 221deg,
-          rgba(var(--rgb), 0.143) 234.7deg,
-          rgba(var(--rgb), 0.208) 248.3deg,
-          rgba(var(--rgb), 0.275) 262deg,
-          rgba(var(--rgb), 0.342) 275.7deg,
-          rgba(var(--rgb), 0.407) 289.3deg,
-          rgba(var(--rgb), 0.464) 303deg,
-          rgba(var(--rgb), 0.509) 316.7deg,
-          rgba(var(--rgb), 0.538) 330.3deg,
-          rgba(var(--rgb), 0.55) 344deg,
-          color-mix(in srgb, rgb(var(--rgb)) 45%, #fff) 351.5deg,
-          #fff 359.5deg,
+          transparent 237.6deg,
+          rgba(var(--rgb), 0.018) 246.9deg,
+          rgba(var(--rgb), 0.067) 256.2deg,
+          rgba(var(--rgb), 0.141) 265.5deg,
+          rgba(var(--rgb), 0.233) 274.8deg,
+          rgba(var(--rgb), 0.339) 284.1deg,
+          rgba(var(--rgb), 0.450) 293.4deg,
+          rgba(var(--rgb), 0.561) 302.6deg,
+          rgba(var(--rgb), 0.667) 311.9deg,
+          rgba(var(--rgb), 0.759) 321.2deg,
+          rgba(var(--rgb), 0.833) 330.5deg,
+          rgba(var(--rgb), 0.882) 339.8deg,
+          rgba(var(--rgb), 0.900) 349.1deg,
+          color-mix(in srgb, rgb(var(--rgb)) 80%, #fff) 354.2deg,
+          color-mix(in srgb, rgb(var(--rgb)) 50%, #fff) 359.5deg,
           transparent 360deg
         );
         opacity: 0;
@@ -492,7 +488,8 @@
         }
       }
 
-      /* 流光：只有「运行中」才转；其余状态整圈常亮（转到别处才亮等于没亮） */      #glow[data-effect="comet"][data-state="running"] .spin {
+      /* 流光：只有「运行中」才转；其余状态整圈常亮（转到别处才亮等于没亮） */
+      #glow[data-effect="comet"][data-state="running"] .spin {
         opacity: 1;
       }
 
@@ -503,9 +500,11 @@
       }
 
       /*
-        非运行态：高光停转隐藏（.spin 的通用规则在下面），整线加亮并按状态
-        呼吸。底线的 base-breathe 与高光层的 glow-breathe 同周期同相位，叠出
-        的整圈明暗与呼吸的节奏一致。
+        非运行态：高光停转隐藏，整线按状态表达节奏：
+        · waiting   等待：1.2s 匀速呼吸（.base / .core / .cglow 同频同相）；
+        · completed 完成：整圈常亮（到点自动淡出）；
+        · failed    失败：与呼吸统一的心跳双脉冲（.core 0.42↔1 叠 .base 0.15↔0.55，
+                    合成后暗谷约 0.51，与呼吸的 pl-glow-failed 观感一致）。
       */
       #glow[data-effect="comet"][data-state="waiting"] .base,
       #glow[data-effect="comet"][data-state="completed"] .base,
@@ -523,22 +522,6 @@
         }
       }
 
-      #glow[data-effect="comet"][data-state="waiting"] .base {
-        animation: base-breathe 1.2s ease-in-out infinite;
-      }
-
-      #glow[data-effect="comet"][data-state="failed"] .base {
-        animation: base-breathe 1.5s ease-in-out infinite;
-      }
-
-      #glow[data-effect="comet"][data-state="waiting"] .core {
-        animation: glow-breathe 1.2s ease-in-out infinite;
-      }
-
-      #glow[data-effect="comet"][data-state="failed"] .core {
-        animation: glow-breathe 1.5s ease-in-out infinite;
-      }
-
       @keyframes glow-breathe {
         0%,
         100% {
@@ -547,6 +530,65 @@
         50% {
           opacity: 0.4;
         }
+      }
+
+      @keyframes comet-base-failed {
+        0% {
+          opacity: 0.15;
+        }
+        12% {
+          opacity: 0.55;
+        }
+        26% {
+          opacity: 0.22;
+        }
+        38% {
+          opacity: 0.55;
+        }
+        60%,
+        100% {
+          opacity: 0.15;
+        }
+      }
+
+      @keyframes comet-core-failed {
+        0% {
+          opacity: 0.42;
+        }
+        12% {
+          opacity: 1;
+        }
+        26% {
+          opacity: 0.5;
+        }
+        38% {
+          opacity: 1;
+        }
+        60%,
+        100% {
+          opacity: 0.42;
+        }
+      }
+
+      #glow[data-effect="comet"][data-state="waiting"] .base {
+        animation: base-breathe 1.2s ease-in-out infinite;
+      }
+
+      #glow[data-effect="comet"][data-state="waiting"] .core,
+      #glow[data-effect="comet"][data-state="waiting"] .cglow {
+        animation: glow-breathe 1.2s ease-in-out infinite;
+      }
+
+      #glow[data-effect="comet"][data-state="failed"] .base {
+        animation: comet-base-failed calc(1600ms / var(--speed)) cubic-bezier(0.37, 0, 0.63, 1) infinite;
+      }
+
+      #glow[data-effect="comet"][data-state="failed"] .core {
+        animation: comet-core-failed calc(1600ms / var(--speed)) cubic-bezier(0.37, 0, 0.63, 1) infinite;
+      }
+
+      #glow[data-effect="comet"][data-state="failed"] .cglow {
+        animation: pl-glow-failed calc(1600ms / var(--speed)) cubic-bezier(0.37, 0, 0.63, 1) infinite;
       }
 
       /* 非「运行中」状态暂停旋转：省掉无谓的 GPU 合成 */
@@ -572,20 +614,16 @@
       }
 
       /*
-        内侧深色细边框（.inner-edge，最低档 1px）：贴在光带内缘的一根深色发丝线，
-        紧挨 6px 色线的内侧往里 1px。作用与 .shadow 同哲学——浅色桌面：给光带
-        内侧一条「暗缝」，把色线和内容隔开，读形靠它；深色桌面：黑上叠黑
-        不可感知，零副作用。背景无关，无需检测桌面明暗。
-
-        用 border 而不是 box-shadow：要的就是一根锐利的线，不带羽化。
-        纯静态层零重绘；宽度取 1px（最低档）——再粗就会读成第二条线，
-        压过色带本身。实机位置 = 光带宽（--w）处向内 1px。
+        内侧深色发丝（.inner-edge）：紧贴光带内缘（流光 --w / 呼吸 --bw）的一根
+        深色发丝。普通屏 1px、Retina / 200% 屏 0.5px（= 1 物理像素，不再被读成
+        第二条黑线），不透明度 0.5。浅底隔形、深底无感，纯静态零重绘。
       */
       .inner-edge {
         position: absolute;
         inset: var(--w);
-        border: 1px solid rgba(0, 0, 0, 0.6);
-        border-radius: max(0px, calc(var(--r) - var(--w)));
+        border: var(--hair) solid rgba(0, 0, 0, 0.5);
+        border-radius: max(0px, calc(var(--rt) - var(--w))) max(0px, calc(var(--rt) - var(--w)))
+          max(0px, calc(var(--rb) - var(--w))) max(0px, calc(var(--rb) - var(--w)));
         pointer-events: none;
       }
 
@@ -616,14 +654,12 @@
 
       /*
         类型分派：data-effect 选表现，同一时刻只渲染一组子层。用 display:none
-        而不是压 opacity——雾散那两张 150/220vmax 的大渐变不生成盒子才真正离场
-        （不占合成纹理），选雾散时扫描层同理。
+        而不是压 opacity——雾散的大渐变不生成盒子才真正离场（不占合成纹理），
+        选雾散时扫描层同理。
       */
       #burst[data-effect="scan"] .burst-pulse,
-      #burst[data-effect="scan"] .burst-haze,
       #burst[data-effect="scan"] .burst-wash,
       #burst[data-effect="rain"] .burst-pulse,
-      #burst[data-effect="rain"] .burst-haze,
       #burst[data-effect="rain"] .burst-wash {
         display: none;
       }
@@ -650,22 +686,18 @@
       }
 
       /*
-        渐显渐隐：约 1/3 时间渐入，尾部渐出，中间不留硬边。
-
-        峰值定在 0.8：这层盖在用户真实桌面上，不能「整块铺满主色」致盲；但它是
-        一次性的短事件，压得太低（初版 0.7 × 扫带 alpha 0.5 ≈ 有效峰值 0.35）
-        余光扫不出来（用户实测「不够明显」）。配合亮核中心 alpha 0.5，中心有效
-        峰值约 0.4、越往边缘越淡——一眼看得到，仍不挡内容。
+        渐显渐隐：快速起势（18% 满幅），尾段自然消散。中心留空光环本身峰值仅
+        0.34，不再需要容器再压到 0.8。
       */
       @keyframes burst-env {
         0% {
           opacity: 0;
         }
-        30% {
-          opacity: 0.8;
+        18% {
+          opacity: 1;
         }
-        62% {
-          opacity: 0.7;
+        70% {
+          opacity: 0.9;
         }
         100% {
           opacity: 0;
@@ -673,81 +705,35 @@
       }
 
       /*
-        雾散两层：亮核 + 漂移薄雾。都只动 transform / opacity（静态渐变整体缩放，
-        零重绘、零模糊滤镜）。边界感主要来自陡峭的 alpha 起伏和环形波前，
-        这里渐变全部走长尾平滑衰减、不设任何环带。
-
-        · 亮核 .burst-pulse：150vmax 的圆（半径 75vmax > 16:9 半对角 ≈57.4vmax），
-          满幅时四角仍落在渐变 ~77% 半径处，保有 ~0.1 的余光，边缘不被「切」出圆边。
-        · 薄雾 .burst-haze：220vmax、偏心 (42% 44%) 的更淡一团；偏心渐变 + 轻微
-          rotate = 亮斑绕着中心慢漂，两层叠加打破「完美圆」的对称边界感。
+        雾散光环（.burst-pulse）：中心 30% 半径以内完全透明（alpha=0），向外推开
+        并收在屏幕边缘——不再像旧版中心实心亮核那样糊在用户正在看的工作区上。
+        静态渐变整体缩放，只动 transform，零重绘、零模糊滤镜。
       */
       .burst-pulse {
         position: absolute;
         left: 50%;
         top: 50%;
-        width: 150vmax;
+        width: 140vmax;
         aspect-ratio: 1;
-        margin: -75vmax 0 0 -75vmax;
+        margin: -70vmax 0 0 -70vmax;
         border-radius: 50%;
         background: radial-gradient(
           circle closest-side,
-          rgba(var(--burst-rgb), 0.5) 0%,
-          rgba(var(--burst-rgb), 0.38) 25%,
-          rgba(var(--burst-rgb), 0.26) 50%,
-          rgba(var(--burst-rgb), 0.15) 72%,
-          rgba(var(--burst-rgb), 0.06) 90%,
+          rgba(var(--burst-rgb), 0) 30%,
+          rgba(var(--burst-rgb), 0.1) 48%,
+          rgba(var(--burst-rgb), 0.34) 68%,
+          rgba(var(--burst-rgb), 0.16) 84%,
           rgba(var(--burst-rgb), 0) 100%
         );
-        transform: scale(0.05);
+        transform: scale(0.12);
       }
 
-      .burst-haze {
-        position: absolute;
-        left: 50%;
-        top: 50%;
-        width: 220vmax;
-        aspect-ratio: 1;
-        margin: -110vmax 0 0 -110vmax;
-        border-radius: 50%;
-        background: radial-gradient(
-          circle closest-side at 42% 44%,
-          rgba(var(--burst-rgb), 0.26) 0%,
-          rgba(var(--burst-rgb), 0.2) 30%,
-          rgba(var(--burst-rgb), 0.13) 55%,
-          rgba(var(--burst-rgb), 0.07) 78%,
-          rgba(var(--burst-rgb), 0.02) 94%,
-          rgba(var(--burst-rgb), 0) 100%
-        );
-        transform: rotate(0deg) scale(0.06);
-      }
-
-      /* 尾段 opacity 微降 = 雾摊开后慢慢变薄消散；transform 跨 60% 帧直接插值 */
       @keyframes burst-pulse {
         from {
-          transform: scale(0.05);
-          opacity: 1;
-        }
-        60% {
-          opacity: 1;
+          transform: scale(0.12);
         }
         to {
-          transform: scale(1);
-          opacity: 0.88;
-        }
-      }
-
-      @keyframes burst-haze {
-        from {
-          transform: rotate(0deg) scale(0.06);
-          opacity: 0.9;
-        }
-        60% {
-          opacity: 0.9;
-        }
-        to {
-          transform: rotate(26deg) scale(1);
-          opacity: 0.72;
+          transform: scale(1.15);
         }
       }
 
@@ -757,13 +743,8 @@
         都只剩 .burst 包络在明暗呼吸（扩散位移消失，实测「第二次起只有呼吸」）。
       */
       .burst.on .burst-pulse {
-        animation: burst-pulse var(--burst) cubic-bezier(0.3, 0.05, 0.35, 1) both;
-        will-change: transform, opacity;
-      }
-
-      .burst.on .burst-haze {
-        animation: burst-haze var(--burst) cubic-bezier(0.3, 0.1, 0.45, 1) both;
-        will-change: transform, opacity;
+        animation: burst-pulse var(--burst) cubic-bezier(0.25, 0.1, 0.3, 1) both;
+        will-change: transform;
       }
 
       /* 四边向内的同色内辉光：雾漫到边缘才点亮（约 45% 时长前隐身，72% 时升满），
@@ -849,7 +830,13 @@
         时长变了只是节奏等比伸缩。
       */
 
-      /* 扫描线：26% 屏高的渐变带，亮线在带子底缘；子元素静止时藏在 -105% 屏高外 */
+      /*
+        扫描线：26% 屏高的渐弱尾迹 + 底部独立的 2px 实色亮线芯（::after）。
+        相比旧版把亮线塞进渐变最后 1% 且混入 45% 白：
+        1) 线芯改为独立 2px 实色 + 下侧 1px 暗发丝（浅色窗口清晰可见）+ 上侧 1px
+           高光 + 14px 色晕（深色桌面立体发光），且线粗不再随屏高变化；
+        2) ::after 的 box-shadow 是静态的，随父层 transform 一起合成移动，零重绘。
+      */
       #burst[data-effect="scan"] .scan {
         position: absolute;
         left: 0;
@@ -860,13 +847,26 @@
         background: linear-gradient(
           to bottom,
           transparent 0%,
-          rgba(var(--burst-rgb), 0.05) 55%,
-          rgba(var(--burst-rgb), 0.22) 86%,
-          rgba(var(--burst-rgb), 0.65) 96%,
-          color-mix(in srgb, rgb(var(--burst-rgb)) 45%, white) 99%,
+          rgba(var(--burst-rgb), 0.06) 50%,
+          rgba(var(--burst-rgb), 0.27) 85%,
+          rgba(var(--burst-rgb), 0.55) 97%,
           transparent 100%
         );
         transform: translateY(-105%);
+      }
+
+      #burst[data-effect="scan"] .scan::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 2px;
+        background: rgb(var(--burst-rgb));
+        box-shadow:
+          0 1px 0 rgba(0, 0, 0, 0.45),
+          0 -1px 0 color-mix(in srgb, rgb(var(--burst-rgb)) 50%, #fff),
+          0 0 14px 3px rgba(var(--burst-rgb), 0.55);
       }
 
       #burst[data-effect="scan"].on .scan {
@@ -925,23 +925,25 @@
       <!-- 全屏特效：每次颜色亮起补放一次（类型标记在 data-effect：fog=雾散 / scan=HUD 扫描 / rain=矩阵雨） -->
       <div class="burst" id="burst" data-effect="fog">
         <i class="burst-pulse"></i>
-        <i class="burst-haze"></i>
         <i class="burst-wash"></i>
-        <!-- 噪点抖动层：盖在雾体三层最上面，打散 8-bit 量化的同心环断层（见 .burst-grain 注释） -->
+        <!-- 噪点抖动层：盖在雾体上面，打散 8-bit 量化的同心环断层（见 .burst-grain 注释） -->
         <i class="burst-grain grain"></i>
-        <!-- HUD 扫描：只有一条从上到下的亮线（移植自 doc/glow-burst-cool-designs.html 的 09） -->
+        <!-- HUD 扫描：2px 实色亮线芯 + 柔和尾迹从顶扫到底 -->
         <i class="scan"></i>
         <!-- 矩阵雨：canvas 引擎（移植自 doc/glitch-designs.html 的 06，播放逻辑在 src/glow.ts） -->
         <canvas class="burst-rain"></canvas>
       </div>
-      <!-- 灯效一：呼吸（静态暗晕垫底，颜色坡整层呼吸，只动 opacity） -->
+      <!-- 灯效一：呼吸（色调暗晕垫底、收窄辉光坡呼吸、贴边细实线芯 + 内侧暗发丝锚定浅底边界） -->
       <div class="breathe">
         <i class="b-halo"></i>
         <i class="b-glow"></i>
+        <div class="ring b-core"></div>
+        <i class="inner-edge"></i>
       </div>
-      <!-- 灯效二：流光（静态暗晕垫底，整线打底、高光层在上、噪点抖动收尾、内侧深色细边框，首尾相连） -->
+      <!-- 灯效二：流光（缩放暗晕 + 同色微晕垫底，实色整线打底、1/3 拖尾高光在上、噪点抖动收尾、内侧发丝描边） -->
       <div class="comet">
         <div class="shadow"></div>
+        <i class="cglow"></i>
         <div class="ring base"></div>
         <div class="ring core"><i class="spin"></i></div>
         <div class="ring grain"></div>

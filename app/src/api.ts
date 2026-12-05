@@ -696,7 +696,11 @@ export const api = {
 
 /** agent id → 展示名。全部是品牌名（语言无关，与 Rust `AgentKind::display_name` 同一份）；
  *  唯一例外 doubao-work 走词表（zh「豆包工作」/ en「Doubao Work」，与
- *  Rust `AgentKind::display_name_lang` 同口径），见 [`agentName`] */
+ *  Rust `AgentKind::display_name_lang` 同口径），见 [`agentName`]。
+ *
+ *  **必须覆盖 Rust `AgentKind::ALL` 的每一个 id**（顺序也照它排）：事件流与悬浮窗只拿得到
+ *  id，没有 `display_name` 可用，漏一个就回落到原始 id —— 界面上直接显示成小写
+ *  `antigravity` / `cursor`（实测被点名过）。`tests/agent-names.test.mjs` 按这份约束兜底。 */
 export const AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   "trae-code": "TRAE",
@@ -707,6 +711,15 @@ export const AGENT_NAMES: Record<string, string> = {
   opencode: "OpenCode",
   dsh: "DeepSeek Harness",
   workbuddy: "WorkBuddy",
+  "gemini-cli": "Gemini CLI",
+  "qwen-code": "Qwen Code",
+  droid: "Factory Droid",
+  grok: "Grok CLI",
+  cursor: "Cursor",
+  "copilot-cli": "Copilot CLI",
+  antigravity: "Antigravity",
+  "kimi-code": "Kimi Code",
+  "kimi-work": "Kimi Work",
 };
 
 export function agentName(id: string): string {
