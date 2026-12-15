@@ -82,6 +82,7 @@ pub mod macos {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
     use objc2_foundation::{NSPoint, NSRect};
+    use tauri::Manager;
 
     /// 全局光标位置（点单位，左上原点）。CoreGraphics 直读——tao 的
     /// cursorPosition 在 Retina 上 y 值错一整屏，不能复用；CGEventCreate(nil)
@@ -111,9 +112,9 @@ pub mod macos {
     }
 
     /// 跟手会话：起始 Cocoa 原点与 CG 光标、桌面联合边界、窗口尺寸。
-    /// 窗口指针以 usize 存放（跨线程持有所有权，解引用只在主线程）。
+    /// 不缓存裸 NSWindow 指针——主线程挪窗时通过 AppHandle 重新查活窗口，避免窗口
+    /// 在拖动途中被关闭后向已释放对象发消息（UAF）。
     struct Session {
-        window: usize,
         origin0: (f64, f64),
         cg0: (f64, f64),
         last: (f64, f64),
@@ -126,32 +127,41 @@ pub mod macos {
     }
 
     /// 主线程调用：记录起始原点/光标与桌面联合边界（所有 NSScreen frame 的并集）。
-    pub unsafe fn begin(ns_window: usize) {
-        let win = ns_window as *mut AnyObject;
-        let frame: NSRect = msg_send![win, frame];
-        let cg0 = cursor::location();
-        let screens: *mut AnyObject = msg_send![objc2::class!(NSScreen), screens];
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        if !screens.is_null() {
-            let count: usize = msg_send![screens, count];
-            for i in 0..count {
-                let s: *mut AnyObject = msg_send![screens, objectAtIndex: i];
-                let f: NSRect = msg_send![s, frame];
-                min_x = min_x.min(f.origin.x);
-                min_y = min_y.min(f.origin.y);
-                max_x = max_x.max(f.origin.x + f.size.width);
-                max_y = max_y.max(f.origin.y + f.size.height);
+    /// 通过 AppHandle 在主线程重新查活窗口，避免跨线程传递裸 NSWindow 指针产生 UAF。
+    pub fn begin(app: &tauri::AppHandle) {
+        let Some(w) = app.get_webview_window(super::WIDGET_LABEL) else {
+            return;
+        };
+        let Ok(ns_win) = w.ns_window() else {
+            return;
+        };
+        let (frame, desktop) = unsafe {
+            let win = ns_win as *mut AnyObject;
+            let frame: NSRect = msg_send![win, frame];
+            let screens: *mut AnyObject = msg_send![objc2::class!(NSScreen), screens];
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            if !screens.is_null() {
+                let count: usize = msg_send![screens, count];
+                for i in 0..count {
+                    let s: *mut AnyObject = msg_send![screens, objectAtIndex: i];
+                    let f: NSRect = msg_send![s, frame];
+                    min_x = min_x.min(f.origin.x);
+                    min_y = min_y.min(f.origin.y);
+                    max_x = max_x.max(f.origin.x + f.size.width);
+                    max_y = max_y.max(f.origin.y + f.size.height);
+                }
             }
-        }
-        if min_x > max_x {
-            (min_x, min_y, max_x, max_y) = (0.0, 0.0, 1920.0, 1080.0);
-        }
+            if min_x > max_x {
+                (min_x, min_y, max_x, max_y) = (0.0, 0.0, 1920.0, 1080.0);
+            }
+            (frame, (min_x, min_y, max_x - min_x, max_y - min_y))
+        };
+        let cg0 = cursor::location();
         *lock() = Some(Session {
-            window: ns_window,
             origin0: (frame.origin.x, frame.origin.y),
             cg0: (cg0.x, cg0.y),
             last: (f64::NAN, f64::NAN),
-            desktop: (min_x, min_y, max_x - min_x, max_y - min_y),
+            desktop,
             size: (frame.size.width, frame.size.height),
         });
     }
@@ -159,10 +169,10 @@ pub mod macos {
     /// 跟手一帧：CG 光标增量换算 Cocoa 原点增量（两空间仅 y 方向相反），主线程
     /// setFrameOrigin。每轴保留 6px 在桌面联合边界内，防把卡片整个拖丢。
     pub fn follow(app: &tauri::AppHandle) {
-        let Some(state) = lock().as_ref().map(|s| (s.window, s.origin0, s.cg0, s.last, s.desktop, s.size)) else {
+        let Some(state) = lock().as_ref().map(|s| (s.origin0, s.cg0, s.last, s.desktop, s.size)) else {
             return;
         };
-        let (window, origin0, cg0, last, desktop, size) = state;
+        let (origin0, cg0, last, desktop, size) = state;
         let cg = cursor::location();
         let mut ox = origin0.0 + (cg.x - cg0.0);
         let mut oy = origin0.1 - (cg.y - cg0.1);
@@ -181,10 +191,19 @@ pub mod macos {
         if let Some(s) = lock().as_mut() {
             s.last = (ox, oy);
         }
-        if let Err(e) = app.run_on_main_thread(move || unsafe {
-            let win = window as *mut AnyObject;
-            let origin = NSPoint { x: ox, y: oy };
-            let _: () = msg_send![win, setFrameOrigin: origin];
+        let app_handle = app.clone();
+        if let Err(e) = app.run_on_main_thread(move || {
+            let Some(w) = app_handle.get_webview_window(super::WIDGET_LABEL) else {
+                return;
+            };
+            let Ok(ns_win) = w.ns_window() else {
+                return;
+            };
+            unsafe {
+                let win = ns_win as *mut AnyObject;
+                let origin = NSPoint { x: ox, y: oy };
+                let _: () = msg_send![win, setFrameOrigin: origin];
+            }
         }) {
             tracing::warn!("悬浮窗跟手挪窗失败（主线程不可用？）: {e}");
         }
@@ -375,7 +394,7 @@ pub mod hover {
         );
         let _ = APP.set(app);
 
-        let tracker = HoverTracker::new(mtm);
+        let tracker = HOVER_TRACKER.get_or_init(|| SendRetained(HoverTracker::new(mtm)));
         let content_view: Retained<objc2_app_kit::NSView> = msg_send![window, contentView];
         let area = NSTrackingArea::initWithRect_options_owner_userInfo(
             <NSTrackingArea as objc2::AnyThread>::alloc(),
@@ -384,12 +403,10 @@ pub mod hover {
                 | NSTrackingAreaOptions::MouseMoved
                 | NSTrackingAreaOptions::ActiveAlways
                 | NSTrackingAreaOptions::InVisibleRect,
-            Some(&*tracker),
+            Some(&*tracker.0),
             None,
         );
         content_view.addTrackingArea(&area);
-        let _ = HOVER_TRACKER.set(SendRetained(tracker));
-        let _ = mtm;
     }
 
     /// 给详情窗口 contentView 挂 ActiveAlways 的进入/离开 tracking area。
@@ -398,7 +415,7 @@ pub mod hover {
         let mtm = MainThreadMarker::new_unchecked();
         let window = &*(ns_window.cast::<objc2_app_kit::NSWindow>());
         let _ = APP.set(app);
-        let tracker = TipHoverTracker::new(mtm);
+        let tracker = TIP_TRACKER.get_or_init(|| SendRetained(TipHoverTracker::new(mtm)));
         let content_view: Retained<objc2_app_kit::NSView> = msg_send![window, contentView];
         let area = NSTrackingArea::initWithRect_options_owner_userInfo(
             <NSTrackingArea as objc2::AnyThread>::alloc(),
@@ -406,11 +423,10 @@ pub mod hover {
             NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::ActiveAlways
                 | NSTrackingAreaOptions::InVisibleRect,
-            Some(&*tracker),
+            Some(&*tracker.0),
             None,
         );
         content_view.addTrackingArea(&area);
-        let _ = TIP_TRACKER.set(SendRetained(tracker));
     }
 }
 
@@ -450,9 +466,9 @@ pub async fn drag(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result
     }
     #[cfg(target_os = "macos")]
     {
-        let ns_window = window.ns_window().map_err(|e| e.to_string())? as usize;
+        let app_handle = app.clone();
         app.clone()
-            .run_on_main_thread(move || unsafe { macos::begin(ns_window) })
+            .run_on_main_thread(move || macos::begin(&app_handle))
             .map_err(|e| e.to_string())?;
         // 手动跟手：不进系统拖动会话（会话自带「拖到菜单栏进全屏」手势，
         // 全局系统行为、无按 App 关闭的 API），轮询光标在主线程直接挪窗口
@@ -549,6 +565,10 @@ pub fn sync(app: &AppHandle, state: &Arc<AppState>) {
 /// 销毁指定窗口。macOS 面板先还原成普通窗口再销毁（面板上的异步销毁路径会抛
 /// NSException，见 glow.rs create 的转换注释）；非面板窗口 restore_window 原样返回。
 fn destroy_window(app: &AppHandle, label: &str) {
+    #[cfg(target_os = "macos")]
+    if label == WIDGET_LABEL {
+        macos::end();
+    }
     if let Some(w) = app.get_webview_window(label) {
         #[cfg(target_os = "macos")]
         let w = crate::glow::restore_window(w);

@@ -311,7 +311,9 @@ impl DshAdapter {
         let js = plugin_js(ctx.port, &ctx.token);
         let plugin_changed = std::fs::read_to_string(&plugin).map(|current| current != js).unwrap_or(true);
         if plugin_changed {
-            jsonio::write_text_atomic(&plugin, &js)?;
+            jsonio::write_secret_text_atomic(&plugin, &js)?;
+        } else {
+            jsonio::ensure_secret_permissions(&plugin);
         }
 
         // 3. 外科手术式更新 patch：首个条目就地修复 name（旧路径不能留着，
@@ -1383,7 +1385,7 @@ function finishTerminal(sessionId) {
   const keys = job ? job.keys : [sessionId];
   const turn = job ? job.turn : undefined;
   for (const k of keys) {
-    pendingTerminal.delete(k);
+    if (!job || pendingTerminal.get(k) === job) pendingTerminal.delete(k);
     // 终态送达后同步摘掉本地运行记账。
     running.delete(k);
   }
@@ -1399,8 +1401,9 @@ async function retryTerminal(sessionId) {
     if (pendingTerminal.get(sessionId) === job) finishTerminal(sessionId);
     return;
   }
+  if (pendingTerminal.get(sessionId) !== job) return;
   if (job.attempt >= TERMINAL_RETRY_ATTEMPTS) {
-    pendingTerminal.delete(sessionId);
+    for (const k of job.keys) if (pendingTerminal.get(k) === job) pendingTerminal.delete(k);
     return;
   }
   job.attempt += 1;
@@ -1454,13 +1457,12 @@ async function enqueueTerminal(body, keys, turn) {
   const job = { body, attempt: 0, timer: null, keys, turn };
   for (const k of keys) pendingTerminal.set(k, job);
   if (await deliver(body)) {
-    finishTerminal(sessionId);
+    if (pendingTerminal.get(sessionId) === job) finishTerminal(sessionId);
     return;
   }
-  const pending = pendingTerminal.get(sessionId);
-  if (!pending) return; // 首次投递在途时被新回合取消
-  pending.attempt = 1;
-  pending.timer = setTimeout(() => {
+  if (pendingTerminal.get(sessionId) !== job) return; // 首次投递在途时被新回合取消或替换
+  job.attempt = 1;
+  job.timer = setTimeout(() => {
     void retryTerminal(sessionId);
   }, retryDelay(1));
 }
@@ -1490,7 +1492,7 @@ function beginTurn(keys) {
   const job = keys.map((k) => pendingTerminal.get(k)).find(Boolean);
   if (job) {
     if (job.timer !== null) clearTimeout(job.timer);
-    for (const k of job.keys) pendingTerminal.delete(k);
+    for (const k of job.keys) if (pendingTerminal.get(k) === job) pendingTerminal.delete(k);
   }
 }
 
@@ -1812,7 +1814,7 @@ export function apply(ctx) {
     const job = keys.map((k) => pendingTerminal.get(k)).find(Boolean);
     if (job) {
       if (job.timer !== null) clearTimeout(job.timer);
-      for (const k of job.keys) pendingTerminal.delete(k);
+      for (const k of job.keys) if (pendingTerminal.get(k) === job) pendingTerminal.delete(k);
     }
     // 记忆表都按双键清（§2.12）：只清一个键会留下孤儿记忆
     for (const k of keys) {

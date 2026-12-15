@@ -149,52 +149,57 @@ fn renderer_logs(root: &Path) -> Vec<PathBuf> {
 }
 
 pub fn spawn(state: Arc<AppState>, tx: mpsc::Sender<NormalizedEvent>) {
-    tauri::async_runtime::spawn(async move {
-        let roots = log_roots();
-        let mut tails: HashMap<PathBuf, Tail> = HashMap::new();
-        loop {
-            if tx.is_closed() {
-                return;
-            }
-            if read(&state.config).agent_enabled("trae-code") {
-                let files: Vec<_> = roots.iter().flat_map(|p| renderer_logs(p)).collect();
-                tails.retain(|path, _| files.contains(path));
-                for path in files {
-                    let signals = match tails.entry(path.clone()).or_default().poll(&path) {
-                        Ok(signals) => signals,
-                        Err(error) => {
-                            tracing::debug!(?path, %error, "TRAE 中止日志读取失败");
-                            continue;
-                        }
-                    };
-                    for signal in signals {
-                        let key = session_key("trae-code", &signal.session_id);
-                        let Some(session) = lock(&state.active_sessions).get(&key).cloned() else {
-                            continue;
+    if let Err(e) = std::thread::Builder::new()
+        .name("trae-abort-watch".into())
+        .spawn(move || {
+            let roots = log_roots();
+            let mut tails: HashMap<PathBuf, Tail> = HashMap::new();
+            loop {
+                if tx.is_closed() {
+                    return;
+                }
+                if read(&state.config).agent_enabled("trae-code") {
+                    let files: Vec<_> = roots.iter().flat_map(|p| renderer_logs(p)).collect();
+                    tails.retain(|path, _| files.contains(path));
+                    for path in files {
+                        let signals = match tails.entry(path.clone()).or_default().poll(&path) {
+                            Ok(signals) => signals,
+                            Err(error) => {
+                                tracing::debug!(?path, %error, "TRAE 中止日志读取失败");
+                                continue;
+                            }
                         };
-                        if signal.timestamp < session.last_activity {
-                            continue;
-                        }
-                        let mut event = NormalizedEvent::from_raw(
-                            "trae-code",
-                            EventKind::RunAborted,
-                            &json!({"session_id": signal.session_id, "cwd": session.cwd, "message": "回合被手动中止"}),
-                        );
-                        event.id =
-                            format!("{EVENT_PREFIX}{}:{}", event.session_id, signal.timestamp);
-                        event.timestamp = signal.timestamp;
-                        // 确定性 id 由事件管道去重；不按会话设冷却，连续两轮中止都应生效。
-                        if let Err(error) = tx.try_send(event) {
-                            tracing::warn!(%error, "TRAE 中止信号投递失败，超时回收兜底");
+                        for signal in signals {
+                            let key = session_key("trae-code", &signal.session_id);
+                            let Some(session) = lock(&state.active_sessions).get(&key).cloned() else {
+                                continue;
+                            };
+                            if signal.timestamp < session.last_activity {
+                                continue;
+                            }
+                            let mut event = NormalizedEvent::from_raw(
+                                "trae-code",
+                                EventKind::RunAborted,
+                                &json!({"session_id": signal.session_id, "cwd": session.cwd, "message": "回合被手动中止"}),
+                            );
+                            event.id =
+                                format!("{EVENT_PREFIX}{}:{}", event.session_id, signal.timestamp);
+                            event.timestamp = signal.timestamp;
+                            // 确定性 id 由事件管道去重；不按会话设冷却，连续两轮中止都应生效。
+                            if let Err(error) = tx.try_send(event) {
+                                tracing::warn!(%error, "TRAE 中止信号投递失败，超时回收兜底");
+                            }
                         }
                     }
+                } else {
+                    tails.clear();
                 }
-            } else {
-                tails.clear();
+                std::thread::sleep(Duration::from_secs(1));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
+        })
+    {
+        tracing::warn!("TRAE 中止日志观察线程启动失败: {e}");
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch, watchEffect } from "vue";
 import { useI18n } from "vue-i18n";
 import { agentIcon, api, type AgentUsage, type DailyUsage, type HourlyUsage, type UsageCoverage } from "../api";
+import { dur, EASE, fadeIn, motion, playFlip, rects, stopAnims, tweenNumber } from "../motion";
 
 const { t, locale } = useI18n();
 
@@ -21,6 +22,9 @@ const range = ref<Range>((() => {
 })());
 
 function onRangeChange(next: Range) {
+  // IPC 落地前冻结展示图：否则 chart 会先用上一区间的旧数据重算（today→d7 只剩 1 根柱），
+  // 被 morph 放大成「24→1→7」两次可见过渡
+  loadingRange.value = true;
   range.value = next;
   try {
     localStorage.setItem(RANGE_KEY, next);
@@ -68,6 +72,8 @@ async function refresh() {
     asOf.value = new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
   } catch (e) {
     loadError.value = t("usage.loadFailed", { error: String(e) });
+  } finally {
+    loadingRange.value = false;
   }
 }
 
@@ -366,6 +372,91 @@ const chart = computed(() => {
 });
 // 图出现 / 数据刷新后补测宽度：首帧 svg 还没挂上，量不到真实渲染宽
 watch(chart, () => void nextTick(measureChart), { flush: "post" });
+
+// 展示与 morph 认 shownChart：区间加载期间冻结旧图，数据落地后一次性 morph 到新图
+const loadingRange = ref(false);
+const shownChart = ref(chart.value);
+watch(chart, (c) => {
+  if (!loadingRange.value) shownChart.value = c;
+});
+
+// ---- 区间切换的连续性（模式 e）：同一批柱节点用 transform morph，不重画不交换 ----
+const pageEl = ref<HTMLElement | null>(null);
+const chartCardEl = ref<HTMLElement | null>(null);
+const labelsEl = ref<SVGGElement | null>(null);
+const PAGE_FLIP_SEL = ".card, .stat, table.usage tbody tr, .empty, .warn-box, .usage-coverage";
+const stTotalEl = ref<HTMLElement | null>(null);
+const stOutputEl = ref<HTMLElement | null>(null);
+const stCacheEl = ref<HTMLElement | null>(null);
+const stReqEl = ref<HTMLElement | null>(null);
+
+function paintStats() {
+  // 统计卡在 v-if="agents.length" 里：watch 是 pre-flush，数据刚到那一帧 DOM 还没挂上，
+  // ref 为空。有数据但没 ref 就等一帧再画，否则首进页面数字会一直空着
+  if (!stTotalEl.value) {
+    if (agents.value.length) void nextTick(paintStats);
+    return;
+  }
+  const s = totals.value;
+  const total = s.input + s.cache + s.output;
+  if (stTotalEl.value) tweenNumber(stTotalEl.value, total, fmt);
+  if (stOutputEl.value) tweenNumber(stOutputEl.value, s.output, fmt);
+  if (stCacheEl.value) tweenNumber(stCacheEl.value, cacheRatio.value * 100, (v) => v.toFixed(1) + "%");
+  if (stReqEl.value) tweenNumber(stReqEl.value, s.requests, (v) => fmtFull(v) + (locale.value === "zh" ? " 次" : ""));
+}
+watch([totals, cacheRatio, locale], paintStats);
+
+// 只认「数据/口径变了」：窗口缩放也会重算 chart（轴文字换档），但那不是过渡，不该演
+const chartSig = () => shownChart.value?.bars.map((b) => `${b.key}:${b.cache}:${b.input}:${b.output}`).join("|") ?? "";
+watch(chartSig, () => {
+  const svg = svgEl.value;
+  const card = chartCardEl.value;
+  const root = pageEl.value;
+  if (!svg || !card || !root || !motion()) return;
+  // viewBox 高度随区间变 → 屏幕 px 与用户单位的比例也变：首帧按旧比例、末帧按新比例换算
+  const oldScale = svg.getBoundingClientRect().width / 960 || 1;
+  const oldH = card.getBoundingClientRect().height;
+  const firstBars = Array.from(svg.querySelectorAll(".bar-segs")).map((g) => {
+    const r = g.getBoundingClientRect();
+    return { x: r.left / oldScale, y: r.top / oldScale, w: r.width / oldScale, h: r.height / oldScale };
+  });
+  const firstPage = rects(root, PAGE_FLIP_SEL);
+  void nextTick(() => {
+    const newScale = svg.getBoundingClientRect().width / 960 || 1;
+    const newH = card.getBoundingClientRect().height;
+    // 卡片高度跟着 viewBox 变：补一段高度过渡，下面的表格卡才不会当场被顶下去
+    if (Math.abs(newH - oldH) > 1) {
+      stopAnims(card, "bark-h");
+      card.style.overflow = "hidden";
+      const a = card.animate([{ height: oldH + "px" }, { height: newH + "px" }], { duration: dur(300), easing: EASE, id: "bark-h" });
+      a.onfinish = () => {
+        card.style.height = "";
+        card.style.overflow = "";
+      };
+    }
+    Array.from(svg.querySelectorAll(".bar-segs")).forEach((g, i) => {
+      const f = firstBars[i];
+      stopAnims(g, "bark-bar");
+      const r = g.getBoundingClientRect();
+      const l = { x: r.left / newScale, y: r.top / newScale, w: r.width / newScale, h: r.height / newScale };
+      if (!f || !f.w || !f.h || !l.w || !l.h) {
+        fadeIn(g as unknown as HTMLElement, { d: 300, at: 0.4 });
+        return;
+      }
+      const dx = f.x - l.x;
+      const dy = f.y - l.y;
+      const sx = f.w / l.w;
+      const sy = f.h / l.h;
+      if (Math.abs(dx) < 0.3 && Math.abs(dy) < 0.3 && Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) return;
+      g.animate(
+        [{ transform: `translate(${dx}px,${dy}px) scale(${sx},${sy})` }, { transform: "none" }],
+        { duration: dur(300), easing: EASE, id: "bark-bar" },
+      );
+    });
+    if (labelsEl.value) fadeIn(labelsEl.value as unknown as HTMLElement, { d: 300, at: 0.5 });
+    playFlip(root, firstPage, { sel: PAGE_FLIP_SEL, d: 280 });
+  });
+});
 const chartTitle = computed(() =>
   t(
     range.value === "today"
@@ -387,7 +478,7 @@ function monthTitle(key: string): string {
 const hoverKey = ref<string | null>(null);
 const cursor = ref<{ x: number; y: number } | null>(null);
 const tipEl = ref<HTMLDivElement | null>(null);
-const hoverBar = computed(() => chart.value?.bars.find((b) => b.key === hoverKey.value) ?? null);
+const hoverBar = computed(() => shownChart.value?.bars.find((b) => b.key === hoverKey.value) ?? null);
 
 function barEnter(bar: Bar, e: MouseEvent) {
   hoverKey.value = bar.key;
@@ -421,7 +512,7 @@ watchEffect(
 </script>
 
 <template>
-  <div>
+  <div ref="pageEl">
     <div class="page-head">
       <div class="page-head-left">
         <h1 class="page-title">{{ $t("usage.title") }}</h1>
@@ -445,23 +536,23 @@ watchEffect(
         <div class="stat-grid">
           <div class="stat">
             <div class="k">{{ $t("usage.totalTokens") }}</div>
-            <div class="v">{{ fmt(totals.input + totals.cache + totals.output) }}</div>
+            <div class="v" ref="stTotalEl"></div>
           </div>
           <div class="stat">
             <div class="k">{{ $t("usage.outputTokens") }}</div>
-            <div class="v">{{ fmt(totals.output) }}</div>
+            <div class="v" ref="stOutputEl"></div>
           </div>
           <div class="stat">
             <div class="k">{{ $t("usage.cacheHit") }}</div>
-            <div class="v">{{ (cacheRatio * 100).toFixed(1) }}%</div>
+            <div class="v" ref="stCacheEl"></div>
           </div>
           <div class="stat">
             <div class="k">{{ $t("usage.requests") }}</div>
-            <div class="v">{{ fmtFull(totals.requests) }}{{ locale === "zh" ? " 次" : "" }}</div>
+            <div class="v" ref="stReqEl"></div>
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" ref="chartCardEl">
           <div class="card-head">
             <span class="card-title">{{ chartTitle }}</span>
             <div class="legend hint">
@@ -470,32 +561,37 @@ watchEffect(
               <span><i class="legend-dot" style="background: var(--c-output)"></i>{{ $t("usage.legendOutput") }}</span>
             </div>
           </div>
-          <svg v-if="chart" ref="svgEl" class="usage-chart" :class="{ 'has-hover': hoverBar }" :viewBox="`0 0 960 ${chart.H}`" role="img" :aria-label="chartTitle" @mousedown.prevent>
-            <g v-for="tick in chart.yTicks" :key="tick.y">
-              <line class="grid" :x1="chart.L" :y1="tick.y" :x2="960 - chart.R" :y2="tick.y" />
-              <text :x="chart.L - 8" :y="tick.y + chart.fontSvg * 0.35" :font-size="chart.fontSvg" text-anchor="end">{{ tick.label }}</text>
+          <svg v-if="shownChart" ref="svgEl" class="usage-chart" :class="{ 'has-hover': hoverBar }" :viewBox="`0 0 960 ${shownChart.H}`" role="img" :aria-label="chartTitle" @mousedown.prevent>
+            <g v-for="tick in shownChart.yTicks" :key="tick.y">
+              <line class="grid" :x1="shownChart.L" :y1="tick.y" :x2="960 - shownChart.R" :y2="tick.y" />
+              <text :x="shownChart.L - 8" :y="tick.y + shownChart.fontSvg * 0.35" :font-size="shownChart.fontSvg" text-anchor="end">{{ tick.label }}</text>
             </g>
+            <!-- 按索引复用柱节点：换区间时同一批节点 morph 到新几何，而不是整批重建 -->
             <g
-              v-for="bar in chart.bars"
-              :key="bar.key"
+              v-for="(bar, i) in shownChart.bars"
+              :key="i"
               class="bar"
               :class="{ active: hoverKey === bar.key }"
               @mouseenter="barEnter(bar, $event)"
               @mousemove="barMove"
               @mouseleave="barLeave"
             >
-              <rect v-for="(seg, si) in bar.segs" :key="si" :class="seg.cls" :x="bar.x" :y="seg.y" :width="bar.w" :height="seg.h" rx="1.5" />
+              <g class="bar-segs">
+                <rect v-for="(seg, si) in bar.segs" :key="si" :class="seg.cls" :x="bar.x" :y="seg.y" :width="bar.w" :height="seg.h" rx="1.5" />
+              </g>
               <rect :x="bar.x - 3" y="18" :width="bar.w + 6" height="248" fill="transparent" />
             </g>
-            <text
-              v-for="lb in chart.xLabels"
-              :key="lb.key"
-              :x="lb.x"
-              :y="chart.labelY"
-              :font-size="chart.fontSvg"
-              :text-anchor="chart.rotate ? 'end' : 'middle'"
-              :transform="chart.rotate ? `rotate(-${chart.rotate} ${lb.x} ${chart.labelY})` : undefined"
-            >{{ lb.label }}</text>
+            <g ref="labelsEl">
+              <text
+                v-for="lb in shownChart.xLabels"
+                :key="lb.key"
+                :x="lb.x"
+                :y="shownChart.labelY"
+                :font-size="shownChart.fontSvg"
+                :text-anchor="shownChart.rotate ? 'end' : 'middle'"
+                :transform="shownChart.rotate ? `rotate(-${shownChart.rotate} ${lb.x} ${shownChart.labelY})` : undefined"
+              >{{ lb.label }}</text>
+            </g>
           </svg>
         </div>
 

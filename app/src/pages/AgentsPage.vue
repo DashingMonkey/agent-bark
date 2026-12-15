@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { api, agentIcon, type AgentStatus, type Diagnostics } from "../api";
 import { locale } from "../i18n";
+import { dur, EASE, fadeIn, ghost, motion, playFlip, rects, stopAnims } from "../motion";
 
 const { t } = useI18n();
 
@@ -11,7 +12,7 @@ const diag = ref<Diagnostics | null>(null);
 const loading = ref(true);
 const loadError = ref("");
 const busy = ref<string | null>(null);
-// 接入成功后的提示（如 CodeBuddy 需在 /hooks 面板审核）
+// 接入成功后的提示（如 TRAE 需在设置里切「本地自动运行」、Qoder 需重启）
 const messages = ref<Record<string, string>>({});
 // 一键开启/关闭：进行中标志与结果汇总
 const bulkBusy = ref(false);
@@ -167,7 +168,86 @@ function toggleMissing() {
   } catch {
     // 存不进去就算了，本次会话内折叠状态仍然生效
   }
+  animateMissing(missingOpen.value);
 }
+
+// ---- 折叠/展开过渡（模式 h / f）：容器高度过渡 + 卡片 25ms 错峰 ----
+const pageEl = ref<HTMLElement | null>(null);
+// 收起动画期间强制保持可见：否则 :hidden 绑定会在 nextTick 当场 display:none，高度动画没人看见
+const missingHeld = ref(false);
+const AG_FLIP_SEL = ".card, .group-title, .group-body, .warn-box, .ok-box, .hint, .empty";
+
+function animateMissing(open: boolean) {
+  const root = pageEl.value;
+  // 不用模板 ref：容器在 v-for 作用域内，Vue 会把 ref 收集成数组（ref_for 语义），
+  // 拿到的不是元素。直接按类名取，与 flipAgents 同口径
+  const body = root?.querySelector<HTMLElement>(".group-body") ?? null;
+  if (!body || !root || !motion()) return;
+  const cards = Array.from(body.children) as HTMLElement[];
+  const first = rects(root, AG_FLIP_SEL);
+  // 连点折叠/展开：撤掉上一轮还没落地的高度与淡入淡出，从当前帧接管
+  stopAnims(body, "bark-h");
+  cards.forEach((c) => stopAnims(c, "bark-fade"));
+  if (open) {
+    body.hidden = false;
+    body.style.height = "auto";
+    const target = body.scrollHeight;
+    body.style.height = "0px";
+    void nextTick(() => {
+      playFlip(root, first, { sel: AG_FLIP_SEL, d: 300 });
+      const a = body.animate([{ height: "0px" }, { height: target + "px" }], { duration: dur(300), easing: EASE, id: "bark-h" });
+      a.onfinish = () => { body.style.height = "auto"; };
+      cards.forEach((c, i) => fadeIn(c, { d: 300, at: 0.45, from: "translateY(-6px)", delay: i * 25 }));
+    });
+  } else {
+    missingHeld.value = true;
+    const h = body.scrollHeight;
+    cards.forEach((c, i) => {
+      stopAnims(c, "bark-fade");
+      c.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-4px)" }],
+        { duration: dur(300) * 0.32, delay: i * 20, easing: "ease-out", fill: "forwards", id: "bark-fade" });
+    });
+    const a = body.animate([{ height: h + "px" }, { height: "0px" }],
+      { duration: dur(300), delay: dur(300) * 0.18, easing: EASE, id: "bark-h" });
+    a.onfinish = () => {
+      missingHeld.value = false;
+      body.style.height = "auto";
+      cards.forEach((c) => stopAnims(c, "bark-fade"));
+    };
+    void nextTick(() => playFlip(root, first, { sel: AG_FLIP_SEL, d: 300 }));
+  }
+}
+
+// ---- 开关提示条 / 列表刷新重排（模式 f / h）----
+function hintKinds(): Set<string> {
+  return new Set(statuses.value.filter((s) => messages.value[s.kind] || problem(s) || actionHint(s)).map((s) => s.kind));
+}
+function flipAgents() {
+  const root = pageEl.value;
+  if (!root || !motion()) return;
+  const first = rects(root, AG_FLIP_SEL);
+  if (loading.value) {
+    // 整表换成「扫描中…」：卡片留残影淡出。父容器 .group-cards 会随整组卸载，
+    // 残影必须钉在活下来的 .stack 上，否则一帧都淡不出来
+    const stack = root.querySelector<HTMLElement>(".stack");
+    root.querySelectorAll<HTMLElement>(".card").forEach((c) => ghost(c, { container: stack }));
+  } else {
+    const live = hintKinds();
+    root.querySelectorAll<HTMLElement>("[data-hint]").forEach((el) => {
+      if (!live.has(el.dataset.hint!) && !el.dataset.leaving) ghost(el, { to: "translateY(-4px)" });
+    });
+  }
+  void nextTick(() => playFlip(root, first, { sel: AG_FLIP_SEL, d: 260 }));
+}
+// 合并成一个 watch：同轮多个 watch 各调一次 flipAgents 会叠出双份残影
+watch(
+  () =>
+    `${loading.value}|` +
+    statuses.value
+      .map((s) => `${s.kind}:${messages.value[s.kind] ? "m" : problem(s) ? "p" : actionHint(s) ? "h" : ""}`)
+      .join("|"),
+  flipAgents,
+);
 
 // ---- 一键开启 / 关闭 ----
 
@@ -225,7 +305,7 @@ onMounted(refresh);
 </script>
 
 <template>
-  <div>
+  <div ref="pageEl">
     <div class="page-head">
       <div class="page-head-left"><h1 class="page-title">{{ $t("agents.title") }}</h1></div>
       <div class="page-actions">
@@ -296,7 +376,11 @@ onMounted(refresh);
           </div>
           <div v-else class="group-title">{{ $t(g.titleKey, { n: g.items.length }) }}</div>
 
-          <template v-if="g.key !== 'missing' || missingOpen">
+          <!-- 卡片容器：未检测到组走 .group-body（高度过渡 + 错峰），已检测到组只是普通排布 -->
+          <div
+            :class="g.key === 'missing' ? 'group-body' : 'group-cards'"
+            :hidden="g.key === 'missing' && !missingOpen && !missingHeld"
+          >
             <div
               v-for="s in g.items"
               :key="s.kind"
@@ -356,11 +440,11 @@ onMounted(refresh);
                 </label>
               </div>
 
-              <div v-if="messages[s.kind]" class="warn-box mt-8">{{ messages[s.kind] }}</div>
-              <div v-else-if="problem(s)" class="warn-box mt-8">{{ problem(s) }}</div>
-              <div v-else-if="actionHint(s)" class="hint mt-8">{{ actionHint(s) }}</div>
+              <div v-if="messages[s.kind]" class="warn-box mt-8" :data-hint="s.kind">{{ messages[s.kind] }}</div>
+              <div v-else-if="problem(s)" class="warn-box mt-8" :data-hint="s.kind">{{ problem(s) }}</div>
+              <div v-else-if="actionHint(s)" class="hint mt-8" :data-hint="s.kind">{{ actionHint(s) }}</div>
             </div>
-          </template>
+          </div>
         </template>
       </template>
     </div>

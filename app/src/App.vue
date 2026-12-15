@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, ensureListening, store } from "./api";
+import { dur, EASE, motion, placePill, stopAnims, stretchPill } from "./motion";
 import TitleBar from "./components/TitleBar.vue";
 import TokenUsagePage from "./pages/TokenUsagePage.vue";
 import AgentsPage from "./pages/AgentsPage.vue";
@@ -43,8 +44,98 @@ const ActiveComp = computed(
 );
 
 function select(id: (typeof TABS)[number]["id"]) {
+  if (id === active.value) return;
   navigated = true;
+  // 先改状态再注册 nextTick：nextTick 回调要排在渲染刷新之后，
+  // 否则量到的 firstElementChild 还是旧页，进场动画会挂到即将离屏的节点上
   active.value = id;
+  transitionPage(id);
+}
+
+// ---- 切页过渡（模式 g）：旧页在前 32% 内朝反方向离场，新页过半后从所选标签那一侧进来 ----
+// KeepAlive 保持不变：保活的是组件实例与表单状态，这里只演 DOM 的进出。
+// 离场用克隆残影：真节点交给 Vue 正常卸载，克隆不参与布局、不接事件，淡完即摘。
+const sidebarEl = ref<HTMLElement | null>(null);
+const pillEl = ref<HTMLElement | null>(null);
+const stageEl = ref<HTMLElement | null>(null);
+let ghostEl: HTMLElement | null = null;
+let enterAnim: Animation | null = null;
+let pillPlaced = false;
+
+function navButtons(): HTMLElement[] {
+  return sidebarEl.value ? Array.from(sidebarEl.value.querySelectorAll<HTMLElement>(".nav-item")) : [];
+}
+function activeButton(): HTMLElement | undefined {
+  return navButtons().find((b) => b.classList.contains("active"));
+}
+function placeNavPill() {
+  const btn = activeButton();
+  if (btn && pillEl.value) placePill(pillEl.value, "y", btn.offsetTop, btn.offsetHeight);
+}
+function clearGhost() {
+  if (!ghostEl) return;
+  stopAnims(ghostEl, "bark-page");
+  ghostEl.remove();
+  ghostEl = null;
+}
+function transitionPage(id: (typeof TABS)[number]["id"]) {
+  const stage = stageEl.value;
+  const btns = navButtons();
+  const from = btns.findIndex((b) => b.classList.contains("active"));
+  const to = btns.findIndex((b) => b.dataset.nav === id);
+  const dir = to > from ? 1 : -1;
+  clearGhost();
+  enterAnim?.cancel();
+  enterAnim = null;
+  const oldEl = stage?.firstElementChild as HTMLElement | null;
+  if (oldEl && stage && motion()) {
+    const g = oldEl.cloneNode(true) as HTMLElement;
+    g.classList.add("page-leaving");
+    g.setAttribute("aria-hidden", "true");
+    g.style.opacity = getComputedStyle(oldEl).opacity;
+    stage.appendChild(g);
+    ghostEl = g;
+    const D = dur(220);
+    const a = g.animate(
+      [{ opacity: Number(g.style.opacity) || 1, transform: "none" }, { opacity: 0, transform: `translateX(${-dir * 8}px)` }],
+      { duration: D * 0.32, easing: "ease-out", fill: "forwards", id: "bark-page" },
+    );
+    a.onfinish = () => {
+      if (ghostEl === g) clearGhost();
+    };
+  }
+  if (stage && motion()) {
+    const D = dur(220);
+    void nextTick(() => {
+      const el = stage.firstElementChild as HTMLElement | null;
+      if (!el || el === ghostEl) return;
+      enterAnim = el.animate(
+        [{ opacity: 0, transform: `translateX(${dir * 12}px)` }, { opacity: 1, transform: "none" }],
+        { duration: D * 0.55, delay: D * 0.45, easing: EASE, fill: "backwards", id: "bark-page" },
+      );
+    });
+  }
+}
+// 选中条跟着落点走：用户切页、引导落点、托盘唤出都经这里；首帧只落位不演
+watch(active, () => {
+  void nextTick(() => {
+    if (!pillPlaced) {
+      placeNavPill();
+      pillPlaced = true;
+      return;
+    }
+    const btn = activeButton();
+    if (btn && pillEl.value) stretchPill(pillEl.value, "y", btn.offsetTop, btn.offsetHeight);
+  });
+});
+// 用量菜单显隐会抽掉/插回一个导航项，偏移整体变化：重新落位
+watch(visibleTabs, () => {
+  void nextTick(() => {
+    if (pillPlaced) placeNavPill();
+  });
+});
+function onResize() {
+  if (pillPlaced) placeNavPill();
 }
 
 const retrying = ref(false);
@@ -90,6 +181,11 @@ const unlisteners: (() => void)[] = [];
 onMounted(() => {
   ensureListening();
   guideToAgents();
+  void nextTick(() => {
+    placeNavPill();
+    pillPlaced = true;
+  });
+  window.addEventListener("resize", onResize);
   // 用量菜单的显隐跟配置走；加载失败保持默认显示（统计页自己会报加载错误）
   api
     .getConfig()
@@ -121,19 +217,25 @@ onMounted(() => {
   }).then((fn) => unlisteners.push(fn));
 });
 
-onUnmounted(() => unlisteners.forEach((f) => f()));
+onUnmounted(() => {
+  unlisteners.forEach((f) => f());
+  window.removeEventListener("resize", onResize);
+  clearGhost();
+});
 </script>
 
 <template>
   <!-- 自绘标题栏（logo + 软件名 + 窗口按钮），取代 Windows 原生标题栏 -->
   <TitleBar />
   <div class="layout">
-    <aside class="sidebar">
+    <aside class="sidebar" ref="sidebarEl">
+      <span class="nav-pill" ref="pillEl" aria-hidden="true"></span>
       <button
         v-for="tab in visibleTabs"
         :key="tab.id"
         type="button"
         class="nav-item"
+        :data-nav="tab.id"
         :class="{ active: active === tab.id }"
         :aria-current="active === tab.id ? 'page' : undefined"
         @click="select(tab.id)"
@@ -155,9 +257,11 @@ onUnmounted(() => unlisteners.forEach((f) => f()));
         <!-- 页面组件一律 KeepAlive 保活：设置页 / 第三方通知页的表单只在「保存」时落盘，
              切页即销毁会把没保存的修改全部丢掉、零提示（见 code-review §1.13）。
              保活后各页自行负责「有未保存的修改」提示（SettingsPage / ChannelsPage） -->
-        <KeepAlive>
-          <component :is="ActiveComp" />
-        </KeepAlive>
+        <div class="page-stage" ref="stageEl">
+          <KeepAlive>
+            <component :is="ActiveComp" />
+          </KeepAlive>
+        </div>
       </div>
     </main>
   </div>

@@ -250,7 +250,8 @@ impl AntigravityAdapter {
     /// 我们的 hook 命令（路径用正斜杠 + 引号，与 claude_style 同规则）
     fn hook_command(&self, ctx: &RegisterCtx, event: &str) -> String {
         let exe = ctx.exe_path.replace('\\', "/");
-        format!("\"{}\" hook --agent {} --event {}", exe, AgentKind::Antigravity.id(), event)
+        let escaped = jsonio::escape_double_quoted_exe(&exe);
+        format!("\"{}\" hook --agent {} --event {}", escaped, AgentKind::Antigravity.id(), event)
     }
 
     /// 某事件在我们组里的期望形态（matcher 事件带包装，裸事件直接条目数组）

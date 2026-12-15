@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   api,
   store,
@@ -22,6 +22,7 @@ import {
 // `t` / `locale()`（与 useI18n 返回的同一个 global composer，模板里同样响应切语言）
 import { locale, t } from "../i18n";
 import { durationUnits, formatDuration } from "../session-time";
+import { ghost, motion, playFlip, rects } from "../motion";
 
 const historyLoaded = ref(false);
 const historyError = ref("");
@@ -64,6 +65,47 @@ const runningRows = computed(() => sessionRows(store.sessions));
  * 一眼就能核对，不用重编应用、也不用翻日志。
  */
 const showIds = ref(false);
+
+// ---- 列表重排（模式 h / d）----
+// 新事件插入、移除、清空、筛选都走同一条路：DOM 更新前量首帧 + 给要消失的行/卡留残影，
+// 更新后把幸存者的位移用 transform 补回去，新行过半后淡入。watch 默认 pre-flush，
+// 回调里 DOM 还是旧的，正好量首帧、认离场者。
+const pageEl = ref<HTMLElement | null>(null);
+const LIST_FLIP_SEL = ".event-item, .card, .empty, .warn-box";
+function flipList() {
+  const root = pageEl.value;
+  if (!root || !motion()) return;
+  const first = rects(root, LIST_FLIP_SEL);
+  const liveSessions = new Set(sessionRows(store.sessions).map((r) => `${r.session.agent}|${r.session.session_id}`));
+  const visible = filter.value ? store.events.filter((e) => e.type === filter.value) : store.events;
+  const liveEvents = new Set(visible.map((e) => e.id));
+  const runningCard = root.querySelector<HTMLElement>('[data-card="running"]');
+  const eventsCard = root.querySelector<HTMLElement>('[data-card="events"]');
+  const ghostRow = (el: HTMLElement, live: boolean) => {
+    if (live || el.dataset.ghosted || el.dataset.leaving) return;
+    el.dataset.ghosted = "1";
+    ghost(el);
+  };
+  // 整卡要卸载时残影整卡：行残影钉在卡里，会跟着卡一起被 Vue 摘掉、淡不完
+  if (runningCard && !liveSessions.size) {
+    if (!runningCard.dataset.ghosted) { runningCard.dataset.ghosted = "1"; ghost(runningCard); }
+  } else {
+    root.querySelectorAll<HTMLElement>("[data-session]").forEach((el) => ghostRow(el, liveSessions.has(el.dataset.session!)));
+  }
+  if (eventsCard && !liveEvents.size) {
+    if (!eventsCard.dataset.ghosted) { eventsCard.dataset.ghosted = "1"; ghost(eventsCard); }
+  } else {
+    root.querySelectorAll<HTMLElement>("[data-event]").forEach((el) => ghostRow(el, liveEvents.has(el.dataset.event!)));
+  }
+  void nextTick(() => {
+    root.querySelectorAll<HTMLElement>("[data-ghosted]").forEach((el) => delete el.dataset.ghosted);
+    playFlip(root, first, { sel: LIST_FLIP_SEL, d: 260 });
+  });
+}
+watch(() => store.events.map((e) => e.id).join("|"), flipList);
+watch(() => store.sessions.map((s) => `${s.agent}|${s.session_id}`).join("|"), flipList);
+watch(filter, flipList);
+watch(showIds, flipList);
 
 // 清空序号：一次历史拉取若跨越了清空，拿回来的就是「清空前」的快照，必须作废
 let clearSeq = 0;
@@ -206,7 +248,7 @@ async function clear() {
 </script>
 
 <template>
-  <div>
+  <div ref="pageEl">
     <div class="page-head">
       <div class="page-head-left"><h1 class="page-title">{{ $t("events.title") }}</h1></div>
       <div class="page-actions">
@@ -237,7 +279,7 @@ async function clear() {
         <!-- 运行中的 agent 会话（实时状态，心跳推送）：
              子代理行打 ↳ + 缩进 + 灰徽标（与悬浮窗、下面的事件列表同一套视觉语言），
              正文弱化，视线自然落在「需要我的那个主会话」上 -->
-        <div v-if="runningRows.length" class="card card-list">
+        <div v-if="runningRows.length" class="card card-list" data-card="running">
           <div class="card-head">
             <span class="card-title">{{ $t("events.runningSessions", { n: runningRows.length }) }}</span>
             <label class="hint id-toggle">
@@ -253,6 +295,7 @@ async function clear() {
             :key="`${row.session.agent}|${row.session.session_id}`"
             class="event-item"
             :class="subagentRowClass(row)"
+            :data-session="`${row.session.agent}|${row.session.session_id}`"
           >
             <div class="row">
               <span v-if="row.depth > 0" class="sub-tree">↳</span>
@@ -308,12 +351,13 @@ async function clear() {
 
         <!-- 事件卡片只在真有条目时渲染：清空后若仍有会话在跑，空态与卡片都不出现，
              不能留下一个没有内容的空面板 -->
-        <div v-else-if="filteredEvents.length" class="card card-list">
+        <div v-else-if="filteredEvents.length" class="card card-list" data-card="events">
           <div
             v-for="e in filteredEvents"
             :key="e.id"
             class="event-item"
             :class="{ 'is-sub': e.is_subagent }"
+            :data-event="e.id"
           >
             <div class="row">
               <span :class="e.completion_deferred ? 'badge' : eventBadgeClass(e.type)">{{ e.completion_deferred ? $t("events.completionDeferred") : eventLabel(e.type) }}</span>

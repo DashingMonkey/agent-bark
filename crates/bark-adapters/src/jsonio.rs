@@ -177,27 +177,74 @@ fn tmp_sibling(path: &Path) -> PathBuf {
     ))
 }
 
-/// 写入临时文件、fsync、再 rename 覆盖目标
-fn write_then_rename(tmp: &Path, path: &Path, text: &str) -> anyhow::Result<()> {
+/// 写入临时文件、fsync、再 rename 覆盖目标。
+/// `secret == true` 时在 Unix 上创建即设 `0o600`（绕过 umask），避免含鉴权 token 的文件
+/// 对同机其他用户可读。
+fn write_then_rename(tmp: &Path, path: &Path, text: &str, secret: bool) -> anyhow::Result<()> {
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(tmp)
+        let mut f = open_tmp_file(tmp, secret)
             .map_err(|e| anyhow::Error::new(e).context(format!("创建临时文件 {} 失败", tmp.display())))?;
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(tmp, path).map_err(|e| anyhow::Error::new(e).context(format!("替换 {} 失败", path.display())))
 }
 
+fn open_tmp_file(tmp: &Path, secret: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    opts.open(tmp)
+}
+
 /// 原子写入文本（临时文件 + rename）；任何失败路径都清理临时文件。
 /// 目标是符号链接时写入解析后的真实文件（rename 覆盖链接本身会把它断成普通文件）。
 pub fn write_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    write_text_atomic_impl(path, text, false)
+}
+
+/// 原子写入含敏感凭据（如本地 daemon token）的文本文件；Unix 下强制 0o600 权限。
+pub fn write_secret_text_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    write_text_atomic_impl(path, text, true)
+}
+
+/// 对已存在但内容未变的敏感文件补紧 0o600 权限（Unix 生效，失败仅记日志）。
+pub fn ensure_secret_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let target = resolve_symlink(path);
+        if let Ok(meta) = std::fs::metadata(&target) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                if let Err(e) = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)) {
+                    tracing::warn!("收紧 {} 权限失败: {e}", target.display());
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn write_text_atomic_impl(path: &Path, text: &str, secret: bool) -> anyhow::Result<()> {
     let path = &resolve_symlink(path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = tmp_sibling(path);
-    let result = write_then_rename(&tmp, path, text);
+    let result = write_then_rename(&tmp, path, text, secret);
     if result.is_err() {
         // 写盘/fsync/rename 任一步失败都不能留下半写临时文件
         let _ = std::fs::remove_file(&tmp);
@@ -217,6 +264,20 @@ pub fn write_doc(path: &Path, doc: &Value) -> anyhow::Result<()> {
 pub fn shell_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     format!("\"{s}\"")
+}
+
+/// 为双引号包裹的 hook 可执行路径做平台相关转义。
+/// - 非 Windows（POSIX shell）：先转义 `\`，再转义 `"`、`$`、`` ` ``，与 [`first_token`] 对称；
+/// - Windows：只转义 `"`（调用方已先做正斜杠归一化）。
+pub(crate) fn escape_double_quoted_exe(exe: &str) -> String {
+    if cfg!(windows) {
+        exe.replace('"', "\\\"")
+    } else {
+        exe.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+    }
 }
 
 /// 我们的可执行文件名（hook 命令第一 token 的文件名必须匹配其一，大小写不敏感）。
@@ -247,7 +308,36 @@ pub(crate) fn first_token(command: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     if let Some(rest) = s.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("").into()
+        // 历史 Windows 反斜杠路径（如 `C:\$tools\AgentBark.exe` 或 UNC `\\server\share\...`）
+        // 不能按 POSIX 规则反转义 `\\` / `\$` / `` \` ``，否则会破坏路径
+        let is_win_backslash_path = rest.starts_with(r"\\")
+            || (rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.as_bytes().get(1) == Some(&b':')
+                && rest.as_bytes().get(2) == Some(&b'\\'));
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    let unescape = if is_win_backslash_path {
+                        next == '"'
+                    } else {
+                        matches!(next, '"' | '$' | '`' | '\\')
+                    };
+                    if unescape {
+                        out.push(next);
+                        chars.next();
+                        continue;
+                    }
+                }
+                out.push(ch);
+            } else if ch == '"' {
+                return out.into();
+            } else {
+                out.push(ch);
+            }
+        }
+        out.into()
     } else if let Some(rest) = s.strip_prefix('\'') {
         let mut chars = rest.char_indices().peekable();
         while let Some((i, ch)) = chars.next() {
@@ -328,6 +418,40 @@ mod tests {
             "& 'D:/unterminated/AgentBark.exe",
         ] {
             assert!(!is_our_entry(&json!({"command":foreign})), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn double_quoted_escapes_and_windows_backslash_paths() {
+        // Unix 双引号内的 POSIX 转义
+        let unix_cmd = r#""/Users/a/\$tools/\`bin\`/AgentBark" hook --agent claude-code --event Stop"#;
+        assert!(is_our_entry(&json!({"command": unix_cmd})));
+        assert!(command_exe_matches(unix_cmd, "/Users/a/$tools/`bin`/AgentBark"));
+
+        // 历史 Windows 反斜杠路径与 UNC 路径不能被误反转义
+        let win_dollar = r#""C:\$tools\AgentBark.exe" hook --agent claude-code --event Stop"#;
+        assert!(is_our_entry(&json!({"command": win_dollar})));
+        assert!(command_exe_matches(win_dollar, r"C:\$tools\AgentBark.exe"));
+
+        let win_unc = r#""\\server\share\AgentBark.exe" hook --agent claude-code --event Stop"#;
+        assert!(is_our_entry(&json!({"command": win_unc})));
+        assert!(command_exe_matches(win_unc, r"\\server\share\AgentBark.exe"));
+    }
+
+    #[test]
+    fn escape_double_quoted_exe_roundtrips_with_first_token() {
+        let raw = r#"/Users/a/$tools/`bin`/"quote"/AgentBark"#;
+        let escaped = escape_double_quoted_exe(raw);
+        let cmd = format!("\"{escaped}\" hook --agent claude-code --event Stop");
+        assert!(is_our_entry(&json!({"command": cmd})));
+        assert_eq!(first_token(&cmd), raw);
+        assert!(command_exe_matches(&cmd, raw));
+        #[cfg(not(windows))]
+        {
+            let with_backslash = r"/Users/a/dir\$x/AgentBark";
+            let esc = escape_double_quoted_exe(with_backslash);
+            let cmd = format!("\"{esc}\" hook --agent claude-code --event Stop");
+            assert_eq!(first_token(&cmd), with_backslash);
         }
     }
 

@@ -77,6 +77,16 @@ fn entry_event(item: &Table) -> Option<&str> {
     item.get("event").and_then(|i| i.as_str())
 }
 
+/// 读取 config.toml 原文：仅文件不存在视为未初始化（空串），
+/// 其余 I/O 或非 UTF-8 编码错误一律向上报错，避免把可读失败误当空文件覆盖用户凭据。
+fn read_config_raw(path: &std::path::Path) -> anyhow::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("读取 {} 失败", path.display()))),
+    }
+}
+
 impl KimiCodeAdapter {
     fn config_path(&self) -> PathBuf {
         #[cfg(test)]
@@ -91,7 +101,8 @@ impl KimiCodeAdapter {
 
     fn hook_command(&self, ctx: &RegisterCtx, event: &str) -> String {
         let exe = ctx.exe_path.replace('\\', "/");
-        format!("\"{}\" hook --agent {} --event {}", exe, AgentKind::KimiCode.id(), event)
+        let escaped = jsonio::escape_double_quoted_exe(&exe);
+        format!("\"{}\" hook --agent {} --event {}", escaped, AgentKind::KimiCode.id(), event)
     }
 }
 
@@ -144,7 +155,7 @@ impl HookAdapter for KimiCodeAdapter {
         if !path.parent().is_some_and(|p| p.exists()) {
             anyhow::bail!("未找到可写入的配置（{} 可能未安装或未初始化）", self.display_name());
         }
-        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        let raw = read_config_raw(&path)?;
         // 解析失败拒绝写入：config.toml 里有用户的 provider 凭据，绝不能整份替换
         let mut doc: DocumentMut = raw
             .parse()
@@ -204,7 +215,7 @@ impl HookAdapter for KimiCodeAdapter {
             return Ok(());
         }
         // 内容级 CAS：读取后被并发修改就拒绝覆盖（与 jsonio::Doc 同口径）
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let current = read_config_raw(&path)?;
         if current != raw {
             anyhow::bail!(
                 "{} 在 agent-bark 读取后被其他程序修改过。为避免覆盖刚发生的改动，本次写入已中止——请重试一次。",
@@ -242,7 +253,7 @@ impl HookAdapter for KimiCodeAdapter {
             doc.remove("hooks");
         }
         if changed && !ctx.dry_run {
-            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            let current = read_config_raw(&path)?;
             if current != raw {
                 anyhow::bail!(
                     "{} 在 agent-bark 读取后被其他程序修改过。为避免覆盖刚发生的改动，本次写入已中止——请重试一次。",
@@ -461,6 +472,19 @@ api_key = "sk-test"
         let adapter = KimiCodeAdapter::with_config(cfg.clone());
         assert!(adapter.register(&ctx()).is_err());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "文件不能被改写");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非 UTF-8 字节不得当成空文件覆盖用户配置
+    #[test]
+    fn non_utf8_config_aborts_without_overwriting() {
+        let dir = tmpdir();
+        let cfg = dir.join("config.toml");
+        let original = [0xffu8, 0xfe, 0x61, 0x00];
+        std::fs::write(&cfg, original).unwrap();
+        let adapter = KimiCodeAdapter::with_config(cfg.clone());
+        assert!(adapter.register(&ctx()).is_err(), "非 UTF-8 配置必须中止写入");
+        assert_eq!(std::fs::read(&cfg).unwrap(), original, "原字节内容不得被覆盖");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

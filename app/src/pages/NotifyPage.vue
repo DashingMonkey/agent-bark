@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onDeactivated, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   api,
@@ -14,8 +14,9 @@ import {
   type StateSound,
 } from "../api";
 import { toast } from "../toast";
+import { placePill, stretchPill } from "../motion";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 const config = ref<BarkConfig | null>(null);
 const monitors = ref<MonitorInfo[]>([]);
@@ -27,6 +28,37 @@ const errorMsg = ref("");
 const volumeDraft = ref<number | null>(null);
 /// 最近一次「该响却没响」的原因（进页面时取一次；超过 5 分钟的不展示）
 const lastSkip = ref<Diagnostics["last_sound_skip"]>(null);
+
+// ---- 「位置」分段控件的共享滑块（模式 g）：前缘先到、途中高度收 15% ----
+const posGroupEl = ref<HTMLElement | null>(null);
+const posPillEl = ref<HTMLElement | null>(null);
+function placePosPill(animate: boolean) {
+  const group = posGroupEl.value;
+  const pill = posPillEl.value;
+  if (!group || !pill) return;
+  const label = group.querySelector<HTMLInputElement>("input:checked")?.closest<HTMLElement>(".radio-btn");
+  if (!label) return;
+  const gr = group.getBoundingClientRect();
+  const lr = label.getBoundingClientRect();
+  // KeepAlive 失活时 DOM 被移到离屏容器：矩形全 0。此时落位会把滑块写成 0 宽
+  // （选中底色全由滑块提供），stretch 还会除出 Infinity 关键帧——量不到就当没发生
+  if (!gr.width || !lr.width) return;
+  const x = lr.left - gr.left - 1; // 减掉 group 的 1px 描边
+  if (animate) stretchPill(pill, "x", x, lr.width);
+  else placePill(pill, "x", x, lr.width);
+}
+function onPosResize() {
+  placePosPill(false);
+}
+let posPlaced = false;
+watch([() => config.value?.glow.edge_position, locale], () => void nextTick(() => {
+  if (!posPlaced) {
+    placePosPill(false);
+    posPlaced = true;
+    return;
+  }
+  placePosPill(true);
+}));
 
 /**
  * 全页即时落盘：页面没有「保存」按钮，任何控件改一下就保存声音与光效分区。
@@ -289,7 +321,23 @@ async function testSound(key: (typeof SOUND_ROWS)[number]) {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  void load();
+  window.addEventListener("resize", onPosResize);
+});
+// 失活期间 resize / 切语言可能把落位跳过（零矩形护栏），激活时补一次。
+// 另：Chromium 在 KeepAlive 把子树移进/移出离屏容器时会重置 radio 的 checked
+// （radio 组按树判定），DOM 状态会与配置脱钩——以配置为准写回，选中底色/白字才不丢
+onActivated(() => void nextTick(() => {
+  const group = posGroupEl.value;
+  if (group && config.value) {
+    const top = config.value.glow.edge_position !== "all";
+    group.querySelectorAll<HTMLInputElement>("input").forEach((i) => {
+      i.checked = i.value === "top" ? top : !top;
+    });
+  }
+  placePosPill(false);
+}));
 
 // 离开页面时兜底熄灭：预览残留不能完全押注后端的定时恢复——正在预览时切走/卸载，
 // 直接 glowOff 收干净（下一次真实事件会重新点亮光效）。页面被 KeepAlive 保活
@@ -299,7 +347,10 @@ function glowOffSafely() {
 }
 
 onDeactivated(glowOffSafely);
-onUnmounted(glowOffSafely);
+onUnmounted(() => {
+  glowOffSafely();
+  window.removeEventListener("resize", onPosResize);
+});
 </script>
 
 <template>
@@ -387,7 +438,8 @@ onUnmounted(glowOffSafely);
                      这里按「不是 all 即顶部」回显，改选任一项都会写回合法值 -->
                 <div class="row">
                   <span class="hint field-label">{{ $t("notify.position") }}</span>
-                  <div class="radio-group" role="radiogroup" :aria-label="$t('notify.edgePositionLabel')">
+                  <div class="radio-group" ref="posGroupEl" role="radiogroup" :aria-label="$t('notify.edgePositionLabel')">
+                    <span class="seg-pill" ref="posPillEl" aria-hidden="true"></span>
                     <label class="radio-btn">
                       <input
                         type="radio"

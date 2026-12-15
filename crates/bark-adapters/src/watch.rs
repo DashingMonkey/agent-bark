@@ -581,6 +581,9 @@ pub fn cleanup_stale_snapshot_dirs(tmp: &Path, min_age: Duration) {
         if !is_snapshot_dir_name(&name.to_string_lossy()) {
             continue;
         }
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let stale = entry
             .metadata()
             .and_then(|m| m.modified())

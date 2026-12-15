@@ -140,6 +140,10 @@ fn run(rx: Receiver<Cmd>) {
             }
         }
 
+        if dev.as_ref().is_some_and(|d| !d.alive()) {
+            dev = None;
+        }
+
         // 要保活就必须有活设备：没开 / 已死（被系统抢占）→ 重建，失败按指数退避重试
         let need_open = keepalive && dev.as_ref().is_none_or(|d| !d.alive());
         if need_open && Instant::now() >= retry_at {

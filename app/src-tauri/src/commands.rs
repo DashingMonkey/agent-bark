@@ -24,12 +24,12 @@ use tokio::sync::mpsc;
 // 白名单与各窗口入口的**实际 invoke 调用面**一一对应（前端 grep 核对）：
 // - "main"（index.html → main.ts → App.vue + pages）：save_config / set_agent_enabled /
 //   test_channel / test_sound / glow_preview / glow_preview_burst / glow_off / dismiss_session /
-//   set_window_border_color（main.ts 主题同步）；
+//   clear_events / set_window_border_color（main.ts 主题同步）；
 // - "main" + "tray-menu"（menu.html → menu.ts 直接 invoke）：recheck_sessions / toggle_mute / quit_app；
 // - "widget"（widget.html → widget.ts）：start_widget_drag / save_widget_position / set_widget_pinned / take_widget_reveal / close_widget；
 // - 任意窗口：show_main_panel（App.vue / widget.ts 都调）与只读命令
 //   （agent_statuses / needs_agent_setup / get_config / diagnostics / list_events /
-//   clear_events / list_active_sessions / usage_daily / usage_by_agent / usage_hourly /
+//   list_active_sessions / usage_daily / usage_by_agent / usage_hourly /
 //   usage_coverage / list_monitors / check_update / open_release_page）；
 // - "glow-*"（glow.html → glow.ts）：只 listen 事件，零命令。
 const MAIN: &[&str] = &["main"];
@@ -272,17 +272,12 @@ fn set_agent_enabled_blocking(
     // 监控型：只写开关，sync_watchers 负责启停。
     // 整个「读-改-写盘」持 config_write（§2.1 单写者语义）：与 save_config 的分区
     // 合并、悬浮窗的单字段写串行，防并发保存交错丢更新（同类写路径一并纳入）。
-    // 锁在 sync_watchers 等副作用之前释放（见 AppState::config_write 的注释）。
+    // 先在 RwLock 锁外落盘，成功后再原子替换内存配置，避免 fsync 阻塞读锁。
     {
         let _write_guard = crate::state::lock(&state.config_write);
-        let mut cfg = crate::state::write(&state.config);
-        // B2：保存旧开关值，save 失败时连同内存态一起回滚，
-        // 避免「内存已开 / 磁盘未写 / hook 已回滚」三方不一致。
-        let old_enabled = cfg.agent_enabled(&kind);
-        cfg.set_agent_enabled(&kind, enabled);
-        if let Err(e) = cfg.save(&state.config_path) {
-            cfg.set_agent_enabled(&kind, old_enabled);
-            drop(cfg);
+        let mut next = crate::state::read(&state.config).clone();
+        next.set_agent_enabled(&kind, enabled);
+        if let Err(e) = next.save(&state.config_path) {
             // 回滚刚写入的 hook，避免状态不一致。
             // exe_path 必须传真实路径：adapter 的 verify/unregister 用它定位我们的条目，
             // 传空串会定位不到，回滚就成了空操作。
@@ -304,6 +299,7 @@ fn set_agent_enabled_blocking(
                 format!("Failed to save config; integration changes were rolled back: {e:#}"),
             ));
         }
+        *crate::state::write(&state.config) = next;
     }
     // 开关已按用户意图落定：启动自检关于这个 agent 的告警（如「配置无法解析，已置为未启用」）
     // 到这就过时了——留着会一直挂到下次重启，看起来像「修复没生效」。
@@ -369,14 +365,15 @@ impl ConfigPatch {
         if let Some(value) = self.channels {
             current.channels = value;
         }
-        if let Some(value) = self.rules {
+        if let Some(mut value) = self.rules {
+            value.aggregate_window_ms = value.aggregate_window_ms.min(bark_core::config::MAX_AGGREGATE_WINDOW_MS);
             current.rules = value;
         }
         if let Some(value) = self.notify {
             current.notify = value;
         }
         if let Some(value) = self.glow {
-            current.glow = value;
+            current.glow = value.sanitize();
         }
         if let Some(value) = self.widget {
             if let Some(enabled) = value.enabled {
@@ -583,13 +580,15 @@ pub async fn close_widget(webview: Webview, app: AppHandle, state: State<'_, Arc
     let cfg_state = state.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         ensure_config_writable(&cfg_state)?;
-        // 单写者（§2.1）：与 save_config 的分区合并串行，「读-改-写盘」全程持锁
+        // 单写者（§2.1）：与 save_config 的分区合并串行，「读-改-写盘」全程持锁，
+        // 在 RwLock 锁外完成落盘，避免 fsync 阻塞读锁
         let _write_guard = crate::state::lock(&cfg_state.config_write);
-        let mut cfg = crate::state::write(&cfg_state.config);
-        cfg.widget.enabled = false;
-        cfg.save(&cfg_state.config_path).map_err(|e| {
+        let mut next = crate::state::read(&cfg_state.config).clone();
+        next.widget.enabled = false;
+        next.save(&cfg_state.config_path).map_err(|e| {
             tr(cfg_state.lang(), format!("保存配置失败: {e:#}"), format!("Failed to save config: {e:#}"))
         })?;
+        *crate::state::write(&cfg_state.config) = next;
         Ok(())
     })
     .await
@@ -717,8 +716,13 @@ pub fn list_events(state: State<'_, Arc<AppState>>, limit: Option<usize>) -> Vec
 /// 返回 id 而不是条数：前端按「后端确实删了哪些」删本地副本，才是两边一致的口径
 /// （按点击瞬间的本地快照删，在清空请求在途时会与后端产生反向偏差）。
 #[tauri::command]
-pub fn clear_events(state: State<'_, Arc<AppState>>, kind: Option<EventKind>) -> Vec<String> {
-    state.clear_history(kind)
+pub fn clear_events(
+    webview: Webview,
+    state: State<'_, Arc<AppState>>,
+    kind: Option<EventKind>,
+) -> Result<Vec<String>, String> {
+    require_window(&webview, MAIN, state.lang())?;
+    Ok(state.clear_history(kind))
 }
 
 /// 运行中的 agent 会话（实时状态）。含惰性 GC，并过滤掉已关闭接入的 agent。
@@ -730,41 +734,66 @@ pub fn list_active_sessions(state: State<'_, Arc<AppState>>) -> Vec<SessionStatu
 /// Token 用量：按日 × agent 聚合（day 闭区间，YYYY-MM-DD）。
 /// 统计关闭 / 库不可用时返回空数组，前端据此显示空态而非报错。
 #[tauri::command]
-pub fn usage_daily(state: State<'_, Arc<AppState>>, from: String, to: String) -> Vec<crate::usage_store::DailyUsage> {
-    state.usage.daily(&from, &to)
+pub async fn usage_daily(
+    state: State<'_, Arc<AppState>>,
+    from: String,
+    to: String,
+) -> Result<Vec<crate::usage_store::DailyUsage>, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || state.usage.daily(&from, &to))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Token 用量：窗口内按 agent 聚合（分 agent 表格）。
 #[tauri::command]
-pub fn usage_by_agent(state: State<'_, Arc<AppState>>, from: String, to: String) -> Vec<crate::usage_store::AgentUsage> {
-    let lang = state.lang();
-    let mut rows = state.usage.by_agent(&from, &to);
-    for r in &mut rows {
-        r.display_name = bark_core::AgentKind::ALL
-            .iter()
-            .find(|k| k.id() == r.agent)
-            .map(|k| k.display_name_lang(lang).to_string())
-            .unwrap_or_else(|| r.agent.clone());
-    }
-    rows
+pub async fn usage_by_agent(
+    state: State<'_, Arc<AppState>>,
+    from: String,
+    to: String,
+) -> Result<Vec<crate::usage_store::AgentUsage>, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let lang = state.lang();
+        let mut rows = state.usage.by_agent(&from, &to);
+        for r in &mut rows {
+            r.display_name = bark_core::AgentKind::ALL
+                .iter()
+                .find(|k| k.id() == r.agent)
+                .map(|k| k.display_name_lang(lang).to_string())
+                .unwrap_or_else(|| r.agent.clone());
+        }
+        rows
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Token 用量：按小时 × agent 聚合（"今天"视图）。day 闭区间 → 本地零点的毫秒边界。
 #[tauri::command]
-pub fn usage_hourly(state: State<'_, Arc<AppState>>, from: String, to: String) -> Vec<crate::usage_store::HourlyUsage> {
-    let parse = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
-    let (Some(f), Some(t)) = (parse(&from), parse(&to)) else { return Vec::new() };
-    let local = chrono::Local::now().timezone();
-    let Some(start) = f.and_hms_opt(0, 0, 0).and_then(|d| d.and_local_timezone(local).single()) else {
-        return Vec::new();
-    };
-    let Some(end) = (t + chrono::Duration::days(1))
-        .and_hms_opt(0, 0, 0)
-        .and_then(|d| d.and_local_timezone(local).single())
-    else {
-        return Vec::new();
-    };
-    state.usage.hourly(start.timestamp_millis(), end.timestamp_millis())
+pub async fn usage_hourly(
+    state: State<'_, Arc<AppState>>,
+    from: String,
+    to: String,
+) -> Result<Vec<crate::usage_store::HourlyUsage>, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let parse = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+        let (Some(f), Some(t)) = (parse(&from), parse(&to)) else { return Vec::new() };
+        let local = chrono::Local::now().timezone();
+        let Some(start) = f.and_hms_opt(0, 0, 0).and_then(|d| d.and_local_timezone(local).earliest()) else {
+            return Vec::new();
+        };
+        let Some(end) = (t + chrono::Duration::days(1))
+            .and_hms_opt(0, 0, 0)
+            .and_then(|d| d.and_local_timezone(local).earliest())
+        else {
+            return Vec::new();
+        };
+        state.usage.hourly(start.timestamp_millis(), end.timestamp_millis())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 用量页脚注：已安装但没有本地用量源的 agent，以及只有条件源的 Qoder。

@@ -44,8 +44,11 @@ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background:
 body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; color: var(--fg); user-select: none; cursor: default; }
 #app { position: absolute; left: 0; top: 0; width: var(--card-w); }
 .card, #edge-handle::before { width: var(--card-w); border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.card { padding: 5px; overflow: hidden; }
-.session-list { max-height: var(--list-max-h); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.card { padding: 5px; overflow: hidden; transition: transform .22s cubic-bezier(.32, .72, 0, 1), filter .22s cubic-bezier(.32, .72, 0, 1); }
+/* 详情窗显示期间卡片让位：缩到 0.94 并压暗 30%（模式 c）。窗口透明，缩出来的边不留色板 */
+.card.tip-open { transform: scale(.94); filter: brightness(.7); }
+/* position:relative：行离场残影以列表为包含块（pin 的坐标基准），滚动量也按它算 */
+.session-list { position: relative; max-height: var(--list-max-h); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .row-item { position: relative; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 7px; border-radius: 5px; }
 .row-item:hover { background: var(--hover); }
 .row-item[data-state="waiting"] { background: var(--wait-bg); box-shadow: inset 0 0 0 1px var(--wait-border); }
@@ -85,7 +88,7 @@ body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, san
 #row-tip.show { opacity: 1; visibility: visible; pointer-events: auto; }
 .tip-heading { color: var(--muted); font-size: 10px; margin-bottom: 4px; }
 .tip-duration { color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-#ctx-menu { position: absolute; z-index: 30; display: none; min-width: 154px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+#ctx-menu { position: absolute; z-index: 30; display: none; min-width: 154px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); will-change: transform; }
 .ctx-item { display: flex; align-items: center; gap: 7px; width: 100%; padding: 8px; border: 0; border-radius: 5px; background: transparent; color: var(--fg); font: 11px "Segoe UI", "Microsoft YaHei", sans-serif; text-align: left; cursor: default; }
 .ctx-item:hover, .ctx-item:focus-visible { background: var(--hover); }
 .ctx-item:disabled { opacity: .5; }

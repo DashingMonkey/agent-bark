@@ -31,28 +31,26 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::usage_collect::{tail_lines, Cursors};
+use crate::usage_collect::{tail_lines, tail_lines_with_offsets, Cursors};
 use crate::usage_store::{UsageRecord, UsageStore};
 
 pub fn poll(store: &UsageStore, c: &mut Cursors, home: &Path) {
     for path in claude_files(home) {
         let stem = stem_of(&path);
-        let lines = tail_lines(&path, c.files.entry(path.clone()).or_insert(0));
+        let lines = tail_lines_with_offsets(&path, c.files.entry(path.clone()).or_insert(0));
         let recs: Vec<UsageRecord> = lines
             .iter()
-            .enumerate()
-            .filter_map(|(i, l)| parse_claude_line(l, &stem, i))
+            .filter_map(|(off, l)| parse_claude_line(l, &stem, *off))
             .collect();
         store.insert(&recs);
     }
     for (root, agent) in [(".gemini", "gemini-cli"), (".qwen", "qwen-code")] {
         for path in chat_files(&home.join(root)) {
             let stem = stem_of(&path);
-            let lines = tail_lines(&path, c.files.entry(path.clone()).or_insert(0));
+            let lines = tail_lines_with_offsets(&path, c.files.entry(path.clone()).or_insert(0));
             let recs: Vec<UsageRecord> = lines
                 .iter()
-                .enumerate()
-                .filter_map(|(i, l)| parse_gemini_line(l, &stem, i, agent))
+                .filter_map(|(off, l)| parse_gemini_line(l, &stem, *off, agent))
                 .collect();
             store.insert(&recs);
         }
@@ -65,22 +63,20 @@ pub fn poll(store: &UsageStore, c: &mut Cursors, home: &Path) {
     }
     for path in named_files(&home.join(".factory").join("sessions"), ".jsonl", 2) {
         let stem = stem_of(&path);
-        let lines = tail_lines(&path, c.files.entry(path.clone()).or_insert(0));
+        let lines = tail_lines_with_offsets(&path, c.files.entry(path.clone()).or_insert(0));
         let recs: Vec<UsageRecord> = lines
             .iter()
-            .enumerate()
-            .filter_map(|(i, l)| parse_droid_line(l, &stem, i))
+            .filter_map(|(off, l)| parse_droid_line(l, &stem, *off))
             .collect();
         store.insert(&recs);
     }
     for path in jsonl_under(&home.join(".grok"), 4) {
         let stem = stem_of(&path);
         let session = parent_name(&path);
-        let lines = tail_lines(&path, c.files.entry(path.clone()).or_insert(0));
+        let lines = tail_lines_with_offsets(&path, c.files.entry(path.clone()).or_insert(0));
         let recs: Vec<UsageRecord> = lines
             .iter()
-            .enumerate()
-            .filter_map(|(i, l)| parse_grok_line(l, &stem, i, &session))
+            .filter_map(|(off, l)| parse_grok_line(l, &stem, *off, &session))
             .collect();
         store.insert(&recs);
     }
@@ -186,7 +182,7 @@ fn str_of(v: &serde_json::Value, keys: &[&str]) -> String {
     String::new()
 }
 
-pub fn parse_claude_line(line: &str, stem: &str, idx: usize) -> Option<UsageRecord> {
+pub fn parse_claude_line(line: &str, stem: &str, idx: u64) -> Option<UsageRecord> {
     let rec: serde_json::Value = serde_json::from_str(line).ok()?;
     if rec.get("type")?.as_str()? != "assistant" {
         return None;
@@ -223,7 +219,7 @@ pub fn parse_claude_line(line: &str, stem: &str, idx: usize) -> Option<UsageReco
     })
 }
 
-pub fn parse_gemini_line(line: &str, stem: &str, idx: usize, agent: &str) -> Option<UsageRecord> {
+pub fn parse_gemini_line(line: &str, stem: &str, idx: u64, agent: &str) -> Option<UsageRecord> {
     let rec: serde_json::Value = serde_json::from_str(line).ok()?;
     let u = rec.get("usageMetadata")?;
     let prompt = num(u, &["promptTokenCount"]);
@@ -279,7 +275,7 @@ pub fn parse_copilot_line(line: &str, session: &str) -> Option<UsageRecord> {
     })
 }
 
-pub fn parse_droid_line(line: &str, stem: &str, idx: usize) -> Option<UsageRecord> {
+pub fn parse_droid_line(line: &str, stem: &str, idx: u64) -> Option<UsageRecord> {
     let rec: serde_json::Value = serde_json::from_str(line).ok()?;
     let u = rec
         .get("tokenUsage")
@@ -308,7 +304,7 @@ pub fn parse_droid_line(line: &str, stem: &str, idx: usize) -> Option<UsageRecor
     })
 }
 
-pub fn parse_grok_line(line: &str, stem: &str, idx: usize, session: &str) -> Option<UsageRecord> {
+pub fn parse_grok_line(line: &str, stem: &str, idx: u64, session: &str) -> Option<UsageRecord> {
     let rec: serde_json::Value = serde_json::from_str(line).ok()?;
     let kind = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let update = rec.get("update");

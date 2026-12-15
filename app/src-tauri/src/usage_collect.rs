@@ -310,8 +310,8 @@ fn session_id_from_path(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 只读新增的**完整行**；文件被截断/轮转（size < 游标）时从头重扫，主键去重兜底。
-pub(crate) fn tail_lines(path: &Path, cursor: &mut u64) -> Vec<String> {
+/// 只读新增的**完整行**并返回每行起始字节偏移；文件被截断/轮转（size < 游标）时从头重扫，主键去重兜底。
+pub(crate) fn tail_lines_with_offsets(path: &Path, cursor: &mut u64) -> Vec<(u64, String)> {
     let Ok(meta) = std::fs::metadata(path) else { return Vec::new() };
     let size = meta.len();
     if size < *cursor {
@@ -328,11 +328,31 @@ pub(crate) fn tail_lines(path: &Path, cursor: &mut u64) -> Vec<String> {
     if f.read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&buf);
-    let Some(pos) = text.rfind('\n') else { return Vec::new() };
-    let lines: Vec<String> = text[..pos].lines().map(|l| l.to_string()).collect();
+    let Some(pos) = buf.iter().rposition(|&b| b == b'\n') else { return Vec::new() };
+    let base = *cursor;
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in buf[..pos].iter().enumerate() {
+        if b == b'\n' {
+            let mut slice = &buf[start..idx];
+            if slice.last() == Some(&b'\r') {
+                slice = &slice[..slice.len() - 1];
+            }
+            lines.push((base + start as u64, String::from_utf8_lossy(slice).into_owned()));
+            start = idx + 1;
+        }
+    }
+    let mut last = &buf[start..pos];
+    if last.last() == Some(&b'\r') {
+        last = &last[..last.len() - 1];
+    }
+    lines.push((base + start as u64, String::from_utf8_lossy(last).into_owned()));
     *cursor += (pos + 1) as u64;
     lines
+}
+
+pub(crate) fn tail_lines(path: &Path, cursor: &mut u64) -> Vec<String> {
+    tail_lines_with_offsets(path, cursor).into_iter().map(|(_, line)| line).collect()
 }
 
 // ---- db 源 ----

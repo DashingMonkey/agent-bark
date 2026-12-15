@@ -101,12 +101,21 @@ function setup(init = {}, options = {}) {
         add: (key) => classes.add(key), remove: (key) => classes.delete(key), contains: (key) => classes.has(key),
         toggle(key, value) { if (value ?? !classes.has(key)) classes.add(key); else classes.delete(key); },
       },
-      append(...nodes) { this.children.push(...nodes); },
-      insertBefore(node, before) { this.children = this.children.filter((n) => n !== node); const index = this.children.indexOf(before); this.children.splice(index < 0 ? this.children.length : index, 0, node); },
+      append(...nodes) { nodes.forEach((n) => { n.parent = this; }); this.children.push(...nodes); },
+      insertBefore(node, before) { this.children = this.children.filter((n) => n !== node); node.parent = this; const index = this.children.indexOf(before); this.children.splice(index < 0 ? this.children.length : index, 0, node); },
       addEventListener(key, fn) { events.set(key, [...(events.get(key) ?? []), fn]); },
       dispatch(key, event = {}) { return Promise.all((events.get(key) ?? []).map((fn) => fn(event))); },
-      setAttribute: noop, remove: noop,
-      querySelector: () => null,
+      setAttribute: noop,
+      // 真删节点：idle 行 / 离场残影的生命周期依赖 remove 生效（旧替身是 noop，
+      // 靠 innerHTML 整棵覆盖掩盖了这一点）
+      remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); this.parent = null; },
+      // 按类名深搜：widget.ts 用 listEl.querySelector(".idle") 判空闲行是否已在
+      querySelector(sel) {
+        const want = sel.replace(/^\./, "");
+        const hit = (n) => (typeof n.className === "string" && n.className.split(/\s+/).includes(want)) || n.classList.contains(want);
+        const walk = (n) => { for (const c of n.children) { if (hit(c)) return c; const r = walk(c); if (r) return r; } return null; };
+        return walk(this);
+      },
       contains: () => false,
       getBoundingClientRect: () => ({ top: 0, bottom: 44, right: 280 }),
     };
@@ -179,6 +188,9 @@ function setup(init = {}, options = {}) {
     },
     "./session-time": { durationUnits: () => ({ hour: "h", minute: "m", second: "s" }) },
     "./theme": { initTheme: noop, onThemeChange: noop },
+    // 行重排 FLIP / 菜单展开动画：沙箱元素没有 getAnimations / querySelectorAll，
+    // motion() 恒假走瞬切分支，靠边与菜单的时序断言不受影响
+    "./motion": { motion: () => false, rects: () => new Map(), playFlip: noop, ghost: noop, stopAnims: noop, dur: (n) => n, EASE: "linear" },
     "./widget-tip": Object.fromEntries(["hideRowTip", "initRowTip", "refreshRowTip", "scheduleRowTip", "scheduleTipHide", "setRowTipLabels"].map((key) => [key, noop])),
     "@tauri-apps/api/event": { listen: async (name, fn) => { listeners.set(name, fn); return noop; }, emitTo: async () => {} },
     "@tauri-apps/api/window": {

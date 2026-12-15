@@ -16,37 +16,46 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 启动看门狗（daemon 生命周期内常驻；未开启 ZCode 接入时不干活）
 pub fn spawn(state: Arc<AppState>, tx: mpsc::Sender<NormalizedEvent>) {
-    tauri::async_runtime::spawn(async move {
-        let dir = bark_adapters::zcode::log_dir_default();
-        let mut tail = AbortLogTail::default();
-        loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
-
-            // 接入关闭 → 不读日志、不上报（与管道门保持一致）
-            if !read(&state.config).agent_enabled("zcode") {
-                continue;
-            }
-            let scan = tail.poll(&dir);
-            // 存活心跳先行：日志活动 = 会话还活着（子代理行向父会话传播，见
-            // `LogLine::parent_session_id`），刷新 last_activity
-            // 以反映真实日志进展。只刷已有条目、不建档（陈年会话不留痕）。
-            for sid in &scan.alive_sessions {
-                crate::state::touch_session(&state, "zcode", sid);
-            }
-            // 主/子回合使用同一有序流：不能先处理全部子事件再处理父终态。
-            for mut ev in scan.lifecycle_events {
-                let key = crate::state::session_key("zcode", &ev.session_id);
-                let session = lock(&state.active_sessions).get(&key).cloned();
-                let source = session.or_else(|| ev.parent_session_id.as_ref().and_then(|parent| {
-                    lock(&state.active_sessions).get(&crate::state::session_key("zcode", parent)).cloned()
-                }));
-                if let Some(source) = source {
-                    ev.cwd = source.cwd;
-                    ev.project = source.project;
+    if let Err(e) = std::thread::Builder::new()
+        .name("zcode-abort-watch".into())
+        .spawn(move || {
+            let dir = bark_adapters::zcode::log_dir_default();
+            let mut tail = AbortLogTail::default();
+            loop {
+                std::thread::sleep(POLL_INTERVAL);
+                if tx.is_closed() {
+                    return;
                 }
-                // 边界不能 best-effort 丢弃：已读日志不会重读，丢失子终态会永久扣住父完成。
-                if tx.send(ev).await.is_err() { return; }
+                // 接入关闭 → 不读日志、不上报（与管道门保持一致）
+                if !read(&state.config).agent_enabled("zcode") {
+                    continue;
+                }
+                let scan = tail.poll(&dir);
+                // 存活心跳先行：日志活动 = 会话还活着（子代理行向父会话传播，见
+                // `LogLine::parent_session_id`），刷新 last_activity
+                // 以反映真实日志进展。只刷已有条目、不建档（陈年会话不留痕）。
+                for sid in &scan.alive_sessions {
+                    crate::state::touch_session(&state, "zcode", sid);
+                }
+                // 主/子回合使用同一有序流：不能先处理全部子事件再处理父终态。
+                for mut ev in scan.lifecycle_events {
+                    let key = crate::state::session_key("zcode", &ev.session_id);
+                    let session = lock(&state.active_sessions).get(&key).cloned();
+                    let source = session.or_else(|| ev.parent_session_id.as_ref().and_then(|parent| {
+                        lock(&state.active_sessions).get(&crate::state::session_key("zcode", parent)).cloned()
+                    }));
+                    if let Some(source) = source {
+                        ev.cwd = source.cwd;
+                        ev.project = source.project;
+                    }
+                    // 边界不能 best-effort 丢弃：已读日志不会重读，丢失子终态会永久扣住父完成。
+                    if tx.blocking_send(ev).is_err() {
+                        return;
+                    }
+                }
             }
-        }
-    });
+        })
+    {
+        tracing::warn!("ZCode 中止日志观察线程启动失败: {e}");
+    }
 }

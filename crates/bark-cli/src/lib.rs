@@ -19,6 +19,8 @@ use std::time::Duration;
 
 /// 读 stdin 的最长等待时间
 const STDIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// 读 stdin 的最大字节数上限（防止异常大 payload 耗尽内存）
+const STDIN_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// 转发给 daemon 的超时。
 /// daemon 就在本机 loopback 上，正常情况是微秒级；这个值同时决定了
 /// **daemon 未运行时阻塞型 hook 的最坏等待**，所以取小值。
@@ -150,9 +152,13 @@ fn persist_pending(event: &NormalizedEvent) {
 fn read_stdin_with_timeout(timeout: Duration) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::stdin().read_to_string(&mut s);
-        let _ = tx.send(s);
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().take(STDIN_MAX_BYTES + 1).read_to_end(&mut buf);
+        if buf.len() as u64 > STDIN_MAX_BYTES {
+            buf.truncate(STDIN_MAX_BYTES as usize);
+            eprintln!("agent-bark: stdin 超过 {} 字节上限，已截断", STDIN_MAX_BYTES);
+        }
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
     match rx.recv_timeout(timeout) {
         Ok(s) => s,
@@ -256,17 +262,24 @@ pub fn drain_pending() -> DrainedPending {
 fn drain_pending_at(path: &PathBuf) -> DrainedPending {
     let mut out = DrainedPending::default();
 
-    // 1) 消费上次崩溃残留的 draining 文件（唯一名各不相同，全部回收）
+    // 1) 消费上次崩溃残留的 draining 文件（按修改时间升序、同时间按文件名排序，
+    //    保证旧残留先于新残留消费，跨文件裁剪时保留最新尾部）
     if let Some(dir) = path.parent() {
         let prefix = "pending.jsonl.draining";
         if let Ok(rd) = std::fs::read_dir(dir) {
-            for entry in rd.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if !name.starts_with(prefix) {
-                    continue;
-                }
-                let p = entry.path();
+            let mut draining_paths: Vec<(std::time::SystemTime, PathBuf)> = rd
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+                .map(|entry| {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    (mtime, entry.path())
+                })
+                .collect();
+            draining_paths.sort();
+            for (_, p) in draining_paths {
                 // 读失败（被占用等）就留着，下次再试；**读成功也不删**——
                 // 删除统一由 ack_drained 在投递处置完后做（见函数头注释）
                 if let Ok(text) = std::fs::read_to_string(&p) {
@@ -285,6 +298,9 @@ fn drain_pending_at(path: &PathBuf) -> DrainedPending {
             out.files.push(tmp);
         }
     }
+    // 跨文件合并后仍强制施加全局 PENDING_CAP 上限（保留最新尾部）
+    let start = out.events.len().saturating_sub(PENDING_CAP);
+    out.events = out.events.split_off(start);
     out
 }
 
@@ -370,7 +386,7 @@ fn requeue_pending_at(path: &PathBuf, events: &[NormalizedEvent]) -> std::io::Re
 
 fn post_to_daemon(config: &BarkConfig, event: &NormalizedEvent) -> bool {
     let url = format!("http://127.0.0.1:{}/event", config.server.port);
-    let client = match reqwest::blocking::Client::builder().timeout(POST_TIMEOUT).build() {
+    let client = match reqwest::blocking::Client::builder().no_proxy().timeout(POST_TIMEOUT).build() {
         Ok(c) => c,
         Err(_) => return false,
     };

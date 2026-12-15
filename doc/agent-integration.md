@@ -139,10 +139,14 @@ Codex 的 `PreToolUse` 中，`request_user_input` / `request_user_input_async`�
 | id | `codebuddy` |
 | 配置文件 | `~/.codebuddy/settings.json` |
 | 安装标记 | `~/.codebuddy/settings.json` / `.mcp.json` / `skills/`，或原生二进制 `%LOCALAPPDATA%\codebuddy\bin`、`~/.local/bin/codebuddy`（**不能只看 `~/.codebuddy` 目录**：WorkBuddy 也会创建它） |
-| 注册事件 | `SessionStart`、`UserPromptSubmit`/`PreToolUse`→activity、`Notification`→input_required、`PostToolUseFailure`→tool_failed、`Stop`→run_completed、**`StopFailure`→run_failed**、**`SessionEnd`→run_aborted（会话结束释放）** |
-| 需要你做 | 在会话里运行 `/hooks` 面板，**审核外部修改的 hooks** 后才会生效 |
+| 注册事件 | `SessionStart`、`UserPromptSubmit`/`PreToolUse`→activity、`Notification`→input_required（**`idle_prompt` 丢弃**）、`PostToolUseFailure`→tool_failed、`Stop`→run_completed、**`StopFailure`→run_failed**、**`SessionEnd`→run_aborted（会话结束释放）** |
+| 需要你做 | 无（**实测 5.14.0 直接生效**，不需要 `/hooks` 审核）；事件流一直没有记录时，才在会话内运行 `/hooks` 面板确认 hooks 已加载 |
 
-**坑**：官方 CLI 事件表此前未公开，现在已挂出（codebuddy.ai/docs/zh/cli/hooks，CodeBuddy Code CLI v1.16.0+ Beta，27+ 事件，近逐字镜像 Claude Code）——已按 Claude Code 同款口径补齐 SessionEnd / StopFailure / 心跳（**本机未安装 CodeBuddy，未实测**；有装机的机器可直接用 `/hooks` 面板核对）。官方同样明确 Stop 在用户中断时不触发，中止释放逻辑与 §1 Claude Code 一致。升级后需**重新开关一次**让新事件写入配置（校验只认 exe 路径，旧配置不会误报失效，但缺新事件）。
+**坑**：官方 CLI 事件表此前未公开，现在已挂出（codebuddy.ai/docs/zh/cli/hooks，CodeBuddy Code CLI v1.16.0+ Beta，27+ 事件，近逐字镜像 Claude Code）——已按 Claude Code 同款口径补齐 SessionEnd / StopFailure / 心跳。官方同样明确 Stop 在用户中断时不触发，中止释放逻辑与 §1 Claude Code 一致。升级后需**重新开关一次**让新事件写入配置（校验只认 exe 路径，旧配置不会误报失效，但缺新事件）。
+
+**不需要审核（2026-12-14 本机实测，CodeBuddy Code CLI 5.14.0）**：官方文档仍写「所有外部修改需在 `/hooks` 面板审核后生效」，实测**不成立**——写进 `~/.codebuddy/settings.json` 的 hooks 下一个回合就直接执行（`~/.codebuddy/logs/<date>/*.log` 里 `[HookExecutor] spawn ... --event UserPromptSubmit` 在写完配置约 1 分钟后出现），配置里没有任何 trust/approved 字段，CodeBuddy 自己的日志里也没有审核记录。所以接入提示不再把「先审核」写成必做步骤，只说「没生效再去 `/hooks` 确认」。
+
+**`Notification` 分两类，`idle_prompt` 必须丢弃（2026-12-14 本机实测）**：官方 hooks 文档把该事件的 matcher 列为 `permission_prompt`（要授权）/ `idle_prompt`（空闲超过 60 秒）/ `auth_success` / `elicitation_dialog`。`~/.codebuddy/logs/<date>/*.log` 里的 `[cbc-kw=HOOK] event=Stop` → `[HookExecutor] ... --event Notification` 两次都是**整 60 秒**后（20:00:26.194 → 20:01:57.910、19:59:02.307 → 20:00:02.310）：这是回合结束后的空闲回声，不是新的等待信号。它远超状态机的 10 秒终态回声窗（`state::IDLE_ECHO_GRACE_MS`），按 `InputRequired` 收下就会给**刚完成的会话**在完成色之后凭空建一行「等待输入」——用户反馈的「结束之后过一段时间会变成等待输入」即此。现在适配层对 CodeBuddy 的 `idle_prompt`（含大小写变体；无 `notification_type` 的旧载荷按正文「waiting for your input」/「等待你的输入」认）整条丢弃，`permission_prompt` 照旧升级为「需要确认」，未知类型仍按「等待输入」保底。Claude Code 的同名正文通知**不跟着改**——它的提问等待没有别的信号，见 §1。
 
 **漏收 Stop 的兜底（2026-11-20，本机未安装 CodeBuddy，未现场实测）**：CodeBuddy 的 `Stop` hook 是 fire-and-forget，IDE 版还有「任务已完成但 hook 没送达 / 宿主提前回收进程」的反馈；此前 5 分钟核验对 CodeBuddy 没有任何来源可读，一次漏收就会永远停在「思考中」。现在 daemon 按 hook 声明的 `transcript_path`（官方 hooks 口径是每条 hook 都带；本机未实测）做只读核验：
 
@@ -759,7 +763,7 @@ Kimi 电脑客户端的「Work」模式（2026-06 上线 Beta，Windows/macOS）
 2. **事件到了吗**：GUI「事件流」页看有没有新事件。有事件但没通知 → 是规则问题（免打扰时段、聚合窗口、子代理事件不通知、渠道开关、静音）；
 3. **hook 被调起了吗**：设 `BARK_DEBUG=1` 后重启 agent，hook 会在 stderr 打印上报结果（含失败原因，不含 token 明文）；
 4. **端口/token 改过吗**：设置页「服务信息」会提示「需重启生效」；
-5. **应用侧要不要信任/重启**：见各 agent 的「需要你做」一列——TRAE / CodeBuddy / Codex 需要信任、Qoder / Qoder CN 未生效时需重启、**ZCode 需要新建会话**；
+5. **应用侧要不要信任/重启**：见各 agent 的「需要你做」一列——TRAE / Codex / Droid 需要信任或审核、Qoder / Qoder CN 未生效时需重启、**ZCode 需要新建会话**；CodeBuddy 实测**不需要**（5.14.0 直接生效）；
 6. **ZCode 专项**：① 它读的是**用户级** `~/.zcode/cli/config.json`，写在项目里的 `hooks` 会被整体忽略；② 看看 `~/.zcode/cli/log/zcode-<日期>.jsonl`——`config.file.invalid`/`Config file failed to load` 说明那份 JSON 不被接受（**最常见的原因是文件带了 UTF-8 BOM**），`hook.run.failed` 说明我们的条目被调起但失败了。
 
 **流光不亮但通知正常**：多半是心跳类事件没注册（见 TRAE / Qoder / CN 的 activity 说明），或者该 agent 是监控型且心跳没发出去。

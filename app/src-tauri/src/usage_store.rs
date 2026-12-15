@@ -139,7 +139,8 @@ impl UsageStore {
                credits     REAL,
                PRIMARY KEY(agent, record_id)
              );
-             CREATE INDEX IF NOT EXISTS usage_record_day ON usage_record(day);",
+             CREATE INDEX IF NOT EXISTS usage_record_day ON usage_record(day);
+             CREATE INDEX IF NOT EXISTS usage_record_ts ON usage_record(ts);",
         )?;
         let cutoff = chrono::Local::now()
             .checked_sub_signed(chrono::Duration::days(RETENTION_DAYS))

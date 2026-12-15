@@ -17,9 +17,11 @@ function page(name, api, exports) {
   const imports = {
     vue: { ...vue, onMounted: noop, onUnmounted: noop, onActivated: noop, onDeactivated: noop },
     // 页面脚本 setup 里的 useI18n()：这些用例只关心提交的配置分片，翻译按 key 原样返回即可
-    "vue-i18n": { useI18n: () => ({ t: (key) => key }) },
+    "vue-i18n": { useI18n: () => ({ t: (key) => key, locale: { value: "zh" } }) },
     "../api": { api, SOUND_EFFECTS: [], EDGE_EFFECTS: [], BURST_EFFECTS: [] },
     "../toast": { toast: noop },
+    // 分段控件共享滑块：沙箱里没有 DOM 可量，落位/滑动都是空操作
+    "../motion": { placePill: noop, stretchPill: noop },
     "@tauri-apps/api/event": { listen: async () => noop },
     "@tauri-apps/plugin-autostart": { isEnabled: async () => false },
   };

@@ -415,8 +415,11 @@ impl HookAdapter for OpenCodeAdapter {
         //    例行刷新白白换 mtime；不一致才走 jsonio 的原子写
         //    （同目录临时文件→rename，避免半写文件被 OpenCode 加载）。
         let js = plugin_js(ctx.port, &ctx.token);
-        if std::fs::read_to_string(plugin_file()).map(|current| current != js).unwrap_or(true) {
-            jsonio::write_text_atomic(&plugin_file(), &js)?;
+        let plugin = plugin_file();
+        if std::fs::read_to_string(&plugin).map(|current| current != js).unwrap_or(true) {
+            jsonio::write_secret_text_atomic(&plugin, &js)?;
+        } else {
+            jsonio::ensure_secret_permissions(&plugin);
         }
 
         // 3. 注册到 opencode.json 的 plugin 数组（外科手术式）

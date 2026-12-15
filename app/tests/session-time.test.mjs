@@ -66,6 +66,8 @@ function eventsPage() {
     },
     "../session-time": timeModule,
     "../i18n": { t: zhT, locale: () => "zh" },
+    // 列表重排动画在沙箱里没有 DOM 可量：motion() 恒假，flipList 直接走瞬切分支
+    "../motion": { motion: () => false, rects: () => new Map(), playFlip: () => {}, ghost: () => {} },
   };
   const source = readFileSync(new URL("../src/pages/EventsPage.vue", import.meta.url), "utf8")
     .match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];

@@ -22,7 +22,9 @@
 //! - 明文库写临时文件、查完立即删除（AI 对话明文不留在磁盘上）。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Once;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -46,6 +48,81 @@ fn db_path() -> Option<PathBuf> {
 
 /// 明文库临时文件：查完即删（Drop 兜底，正常路径也会显式删）
 struct TempDb(PathBuf);
+
+/// 残留明文临时库超过该时长才在启动清理中删除，避免误删并行实例/测试正在使用的文件
+const STALE_TEMP_AGE: Duration = Duration::from_secs(300);
+
+fn private_temp_dir() -> anyhow::Result<PathBuf> {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("agent-bark")
+        .join("trae-tmp");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| anyhow::anyhow!("创建 TRAE 临时目录失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            tracing::warn!("收紧 TRAE 临时目录 {} 权限失败: {e}", dir.display());
+        }
+    }
+    static CLEANED: Once = Once::new();
+    CLEANED.call_once(|| {
+        let own_prefix = format!("trae-{}-", std::process::id());
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if !s.starts_with("trae-") || !s.ends_with(".db") || s.starts_with(&own_prefix) {
+                    continue;
+                }
+                let is_stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > STALE_TEMP_AGE);
+                if is_stale {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    });
+    Ok(dir)
+}
+
+fn create_private_temp_db(plain: &[u8]) -> anyhow::Result<TempDb> {
+    use std::io::Write;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = private_temp_dir()?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("trae-{}-{nanos}-{seq}.db", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("创建明文临时库失败: {e}"))?;
+    let tmp = TempDb(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("收紧 TRAE 明文临时库 {} 权限失败: {e}", tmp.0.display());
+        }
+    }
+    file.write_all(plain)
+        .map_err(|e| anyhow::anyhow!("写明文临时库失败: {e}"))?;
+    Ok(tmp)
+}
 
 impl Drop for TempDb {
     fn drop(&mut self) {
@@ -91,11 +168,11 @@ pub fn collect(store: &UsageStore, c: &mut Cursors) {
 /// 解密整库 → 查 `llm_default` 行 → 立刻删明文。返回（记录，最新 created_at 秒）。
 fn read_records(db: &Path, since: i64) -> anyhow::Result<(Vec<UsageRecord>, i64)> {
     let mut plain = bark_adapters::trae_db::decrypt_db(db)?;
-    let tmp = TempDb(std::env::temp_dir().join(format!("agent-bark-trae-{}.db", std::process::id())));
-    std::fs::write(&tmp.0, &plain).map_err(|e| anyhow::anyhow!("写明文临时库失败: {e}"))?;
-    // 明文整库在内存里用完即清零（尽力而为；磁盘副本由 TempDb 删除）
-    plain.fill(0);
+    let tmp = create_private_temp_db(&plain);
+    // 明文整库在内存里用完即清零（无论落盘成功与否；磁盘副本由 TempDb 删除）
+    bark_adapters::watch::wipe_secret(&mut plain);
     drop(plain);
+    let tmp = tmp?;
 
     let conn = Connection::open_with_flags(&tmp.0, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| anyhow::anyhow!("打开明文临时库失败: {e}"))?;

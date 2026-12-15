@@ -46,10 +46,22 @@ fn repo() -> String {
     }
 }
 
-/// 仓库 slug 的合法字符集（字母数字与 `.` `_` `-` `/`），保证拼出的 URL 无需转义
+/// 仓库 slug 必须是严格的 `owner/repo`（两段、非 `.`/`..`、仅含字母数字与 `.` `_` `-`），
+/// 保证拼出的 URL 无需转义且不会出现路径穿越
 fn is_safe_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    if repo.contains('/') {
+        return false;
+    }
+    [owner, repo].iter().all(|seg| {
+        !seg.is_empty()
+            && *seg != "."
+            && *seg != ".."
+            && !seg.contains("..")
+            && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
 }
 
 /// Gitee 主源地址（接口, 发布页）
@@ -182,7 +194,12 @@ fn fetch(api: &str, page: &str, source: &str, current: &str, lang: bark_core::La
 
     Ok(UpdateInfo {
         current: current.to_string(),
-        latest: tag.trim_start_matches(|c| c == 'v' || c == 'V').to_string(),
+        latest: tag
+            .trim_start_matches(|c| c == 'v' || c == 'V')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .to_string(),
         newer,
         source: source.to_string(),
         page_url: page.to_string(),
@@ -335,5 +352,11 @@ mod tests {
         assert!(is_safe_slug("dashingmonkey/agent-bark"));
         assert!(!is_safe_slug("a/b&calc"));
         assert!(!is_safe_slug(""));
+        assert!(!is_safe_slug("a/b/c"));
+        assert!(!is_safe_slug("../a"));
+        assert!(!is_safe_slug("a/.."));
+        assert!(!is_safe_slug("/a"));
+        assert!(!is_safe_slug("a/"));
+        assert!(!is_safe_slug("onlyowner"));
     }
 }

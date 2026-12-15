@@ -39,6 +39,7 @@ import { initTheme } from "./theme";
 import type { TipRequest } from "./widget-tip";
 import { CARD_WIDTH, MAX_LIST_HEIGHT, fitPosition, splitName, SubagentLabels, type Rect } from "./widget-layout";
 import { containsPoint, dockRect, edgeAtPoint, edgeFrame, edgeMotion, edgeTransform, edgeThreshold, isMacOS, type EdgeSide, type Point } from "./widget-edge";
+import { dur, EASE, ghost, motion, playFlip, rects, stopAnims } from "./motion";
 import logo from "./assets/logo.png";
 
 const win = getCurrentWindow();
@@ -563,6 +564,11 @@ let listContentHeight = 32;
 
 function render() {
   const list = currentRows();
+  // 行重排（模式 h）：先量首帧，insertBefore 之后把位移补回去；新行淡入、被删的行留残影
+  const flipFirst = motion() ? rects(listEl, ".row-item") : null;
+  // 离场残影要在插新行之前钉位：否则旧行已被新行顶下去，残影就从错位开始淡出
+  const keepKeys = new Set(list.map((r) => sessionRowKey(r.agent, r.key)));
+  for (const [key, el] of rowElements) if (!keepKeys.has(key)) { ghost(el); el.remove(); rowElements.delete(key); }
   const keep = new Set<string>();
   const labelKeys = new Set(sessions.map((s) => sessionRowKey(s.agent, s.session_id)));
   for (const key of abortedRows.keys()) labelKeys.add(key);
@@ -591,10 +597,16 @@ function render() {
     if (el.innerHTML !== markup) el.innerHTML = markup;
     if (listEl.children[index] !== el) listEl.insertBefore(el, listEl.children[index] ?? null);
   });
-  for (const [key, el] of rowElements) if (!keep.has(key)) { el.remove(); rowElements.delete(key); }
   const idle = listEl.querySelector(".idle");
   if (list.length) idle?.remove();
-  else if (!idle) listEl.innerHTML = '<div class="row-item idle"><img src="' + logo + '" alt=""><span>' + escapeHtml(t("floating.idle")) + '</span></div>';
+  else if (!idle) {
+    // 不用 innerHTML 覆盖 listEl：那会把刚钉上的离场残影整棵抹掉、一帧都淡不出来
+    const idleRow = document.createElement("div");
+    idleRow.className = "row-item idle";
+    idleRow.innerHTML = '<img src="' + logo + '" alt=""><span>' + escapeHtml(t("floating.idle")) + '</span>';
+    listEl.append(idleRow);
+  }
+  if (flipFirst) playFlip(listEl, flipFirst, { sel: ".row-item", d: 240 });
   listContentHeight = list.length ? list.reduce((height, row, index) => height + (row.subagent ? 29 : 32) + (index > 0 && !row.subagent && list[index - 1].subagent ? 6 : 0), 0) : 32;
   const attentionCount = list.filter((r) => r.state === "waiting" || r.state === "failed").length;
   footerEl.innerHTML = '<span>' + escapeHtml(t("floating.footerSessions", list.filter((r) => !r.placeholder).length)) + '</span><b>' + escapeHtml(t("floating.footerAttention", attentionCount)) + '</b>';
@@ -1090,6 +1102,9 @@ async function sendTipRow(row: HTMLElement) {
   // 也按全屏矩形钳位；其余按工作区
   const snap = dockSide === "top" && isMacOS() ? full : screen;
   const cardTop = cardEl.getBoundingClientRect().top;
+  // 详情显示期间卡片缩到 0.94（围绕中心，且有 220ms 过渡）：行偏移要除回**当前实际**
+  // 缩放系数，否则过渡窗口内量到的插值几何会被过度补偿，触发详情重排抖动
+  const cardScale = new DOMMatrixReadOnly(getComputedStyle(cardEl).transform).a || 1;
   // 几何取整：亚像素坐标会让详情侧「内容/几何未变」去重失效，触发无谓重排（1–2px 抖动）
   const req: TipRequest = {
     key: row.dataset.key ?? "",
@@ -1098,7 +1113,7 @@ async function sendTipRow(row: HTMLElement) {
     startedAt: Number(row.dataset.startedAt) || 0,
     card: { x: Math.round(position.x), y: Math.round(position.y), width: CARD_W, height: Math.round(expandedH) },
     screen: { x: Math.round(snap.x), y: Math.round(snap.y), width: Math.round(snap.width), height: Math.round(snap.height) },
-    rowTop: Math.round(row.getBoundingClientRect().top - cardTop),
+    rowTop: Math.round((row.getBoundingClientRect().top - cardTop) / cardScale),
   };
   void emitTo(TIP_LABEL, "bark://tip-row", req);
 }
@@ -1237,6 +1252,25 @@ async function openMenuImpl(cx: number, cy: number) {
   menuEl.style.left = `${mx}px`;
   menuEl.style.top = `${my}px`;
   menuOpen = true;
+  // 菜单从光标所在的角展开（模式 f），菜单项过半后 25ms 错峰淡入
+  if (motion()) {
+    stopAnims(menuEl, "bark-menu");
+    const ox = cx - mx < mw / 2 ? "left" : "right";
+    const oy = cy - my < mh / 2 ? "top" : "bottom";
+    menuEl.style.transformOrigin = `${ox} ${oy}`;
+    menuEl.animate(
+      [{ transform: "scale(.9)", opacity: 0 }, { transform: "scale(1)", opacity: 1 }],
+      { duration: dur(200), easing: EASE, id: "bark-menu", fill: "both" },
+    );
+    Array.from(menuEl.querySelectorAll(".ctx-item")).forEach((node, i) => {
+      const el = node as HTMLElement;
+      stopAnims(el, "bark-fade");
+      el.animate(
+        [{ opacity: 0, transform: "translateY(-3px)" }, { opacity: 1, transform: "none" }],
+        { duration: dur(200) * 0.5, delay: dur(200) * 0.5 + i * 25, easing: EASE, fill: "backwards", id: "bark-fade" },
+      );
+    });
+  }
 }
 
 async function closeMenuImpl() {
@@ -1244,6 +1278,16 @@ async function closeMenuImpl() {
   // 窗口可能已被上移/撑高：这里同样要做完还原，别把 menuMoving 卡在 true
   if (!menuOpen && !menuMoving) return;
   menuOpen = false;
+  // 沿原路收一下再隐藏：这个 await 在窗口还原之前，菜单不会被裁；
+  // 队列串行保证下一次 openMenu 整体排在还原之后
+  if (motion() && menuEl.style.display !== "none") {
+    stopAnims(menuEl, "bark-menu");
+    await menuEl
+      .animate([{ transform: "scale(1)", opacity: 1 }, { transform: "scale(.94)", opacity: 0 }],
+        { duration: 120, easing: "ease-out", id: "bark-menu", fill: "forwards" })
+      .finished.catch(() => {});
+  }
+  stopAnims(menuEl, "bark-menu");
   menuEl.style.display = "none";
   const savedY = menuSavedY;
   menuSavedY = null;
@@ -1400,6 +1444,11 @@ void Promise.all([
       requestEdge(false);
     }
     replayRowHover(e.payload);
+  }),
+  // 详情窗真的显示/收起时回报：卡片随之缩到 0.94 并压暗 30%（模式 c）。
+  // 由 tip 侧在落位成功后回报，意图延时（220ms）期间不压，避免「还没显示就先暗」
+  listen<boolean>("bark://tip-shown", (e) => {
+    cardEl.classList.toggle("tip-open", !!e.payload);
   }),
 ]).then(consumeTrayReveal).catch((e) => console.warn("订阅悬浮窗事件失败：", e));
 void loadSessions().catch((e) => console.warn("拉取会话快照失败：", e));

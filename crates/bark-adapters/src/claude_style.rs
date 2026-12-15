@@ -87,7 +87,8 @@ impl ClaudeStyleAdapter {
         if cfg!(windows) && matches!(self.spec.kind, AgentKind::TraeCode | AgentKind::Codex) {
             return format!("& '{}' hook --agent {} --event {}", exe.replace('\'', "''"), self.spec.kind.id(), event);
         }
-        format!("\"{}\" hook --agent {} --event {}", exe, self.spec.kind.id(), event)
+        let escaped = jsonio::escape_double_quoted_exe(&exe);
+        format!("\"{}\" hook --agent {} --event {}", escaped, self.spec.kind.id(), event)
     }
 
     /// 该 adapter 实际要写的配置文件列表
@@ -587,6 +588,18 @@ impl HookAdapter for ClaudeStyleAdapter {
             && raw.get("notification_type").and_then(Value::as_str) == Some("idle_prompt") {
             return None;
         }
+        // CodeBuddy 的 Notification 同样分「要授权」与「空闲提醒」两类（官方 hooks 文档的
+        // matcher：permission_prompt / idle_prompt / auth_success / elicitation_dialog）。
+        // 空闲提醒是**回合结束 60 秒**必到的回声：本机 2026-12-14 实测 `[cbc-kw=HOOK]
+        // event=Stop` 20:00:26.194 → `--event Notification` 20:01:57.910、
+        // 19:59:02.307 → 20:00:02.310，两次都是整 60 秒后。它远超状态机的 10 秒终态回声窗
+        // （`state::IDLE_ECHO_GRACE_MS`），按 InputRequired 收下就会给**刚完成的会话**凭空
+        // 建一行「等待输入」（用户报的「结束后过一段时间变成等待输入」就是它）。
+        // 完成本身由 Stop 上报，这里整条丢弃。
+        if self.spec.kind == AgentKind::CodeBuddy && event_name == "Notification" && is_idle_notification(raw)
+        {
+            return None;
+        }
         // Qoder 的内置「记忆」后台代理会在主回合 `Stop` 之后起跑 fork 回合，用工具读写
         // `~/.qoder[-cn]` 自己的记忆库，却按**父会话 id**触发我们的工具 hook、且没有终态——
         // 放它进管道就会给一个刚完成的会话凭空建出一条永远收不掉的「思考中」行
@@ -719,9 +732,7 @@ fn spec_trust_hint_en(kind: AgentKind) -> Option<&'static str> {
         AgentKind::TraeCode => Some(
             "TRA (formerly TraeCode): after integrating, enable the global config under Settings > Hooks and switch \"Run Mode\" from the default \"Sandbox Run\" to \"Local Auto Run\", otherwise it will not take effect; Agent Hooks logs are shown on the same page",
         ),
-        AgentKind::CodeBuddy => Some(
-            "CodeBuddy requires running the /hooks panel in a session and approving the externally modified hooks before they take effect",
-        ),
+        AgentKind::CodeBuddy => None, // 启用即生效，没有需要用户做的事（见 codebuddy() 的 trust_hint）
         AgentKind::Qoder => Some(
             "Qoder: if it doesn't take effect, fully quit and restart the app",
         ),
@@ -906,6 +917,26 @@ fn is_permission_prompt(raw: &Value) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("permission"))
 }
 
+/// 通知型事件是否是「空闲提醒」（回合结束 60 秒后自动发的回声），不是新的等待信号。
+///
+/// 判据来源：CodeBuddy 官方 hooks 文档把 `Notification` 的 matcher 列为
+/// `permission_prompt`（要授权）/ `idle_prompt`（空闲超过 60 秒）/ `auth_success` /
+/// `elicitation_dialog`，本机实测 Stop 后整 60 秒必到一条（见 `normalize` 的实测记录）。
+/// 无 `notification_type` 的旧版/变体载荷才退回正文判断（中英文案都认），
+/// 有类型时**只认类型**——不能按正文猜，`permission_prompt` 的正文里也可能带「等你输入」。
+fn is_idle_notification(raw: &Value) -> bool {
+    if let Some(kind) = raw.get("notification_type").and_then(Value::as_str) {
+        return kind.to_ascii_lowercase().contains("idle");
+    }
+    raw.get("message").and_then(Value::as_str).is_some_and(|message| {
+        let message = message.to_ascii_lowercase();
+        message.contains("waiting for your input")
+            || message.contains("waiting for input")
+            || message.contains("等待你的输入")
+            || message.contains("等待您的输入")
+    })
+}
+
 /// 清掉 hooks 里指向已下线 agent 的 agent-bark 条目（含因此变空的组与事件键）。
 /// 返回是否有改动。
 fn strip_retired_entries(hooks: &mut Value) -> bool {
@@ -1080,11 +1111,19 @@ pub fn trae_code() -> ClaudeStyleAdapter {
 /// v1.16.0+，Beta）取子集——该文档是 Claude Code hooks 的近逐字镜像，27+ 事件，
 /// 含 `SessionEnd`（reason: clear / logout / prompt_input_exit / other）与
 /// `StopFailure`（回合因 API 错误结束）。此前这里只写 3 个事件是囿于「官方
-/// 事件表未公开」；现在有文档了，按 Claude Code 同款口径补齐（**未实测**；
-/// 本机未安装 CodeBuddy，有装机的机器可直接用 `/hooks` 面板核对）：
+/// 事件表未公开」；现在有文档了，按 Claude Code 同款口径补齐：
 /// - `Stop` 官方同样明确「用户中断时不触发」→ 中止回合靠 `SessionEnd` 释放。
 /// - `UserPromptSubmit` / `PreToolUse` → Activity 心跳（此前会话只在等待/失败时可见）。
 /// - `PostToolUseFailure` → ToolFailed（工具级失败）。
+///
+/// **2026-12-14 本机实测（CodeBuddy Code CLI 5.14.0）**：
+/// - `Stop` / `UserPromptSubmit` / `Notification` / `SessionEnd` 都按预期触发；
+/// - **写入 `~/.codebuddy/settings.json` 的 hooks 下一回合直接执行，不需要任何审核**——
+///   配置文件里没有 trust/approved 字段，CodeBuddy 日志里也没有审核记录。官方文档那句
+///   「外部修改的 hooks 需在 `/hooks` 面板审核后生效」与实测不符，所以本适配器
+///   **不挂 trust_hint**（卡片上那个感叹号是「需要你处理」的语义，没事情要处理就不该出现）；
+/// - 回合结束 60 秒后必到一条 `Notification`（`notification_type=idle_prompt`），
+///   见 `normalize` 里的过滤；
 /// CodeBuddy 的安装标记（2026-09 收紧）。**不能**用 `~/.codebuddy` 目录本身：
 /// WorkBuddy（同厂产品，内嵌 CodeBuddy CLI 内核）只装 WorkBuddy 也会创建该目录——
 /// 实测 WorkBuddy-only 机器（注册表无 CodeBuddy、PATH 无 codebuddy）上，目录里只有
@@ -1124,8 +1163,14 @@ pub fn codebuddy() -> ClaudeStyleAdapter {
         install_markers: codebuddy_install_markers(),
         config_paths: ConfigPaths::FromHome(|env| vec![home(env).join(".codebuddy").join("settings.json")]),
         event_map: MAP,
-        // CodeBuddy 外部修改 hooks 需在 /hooks 面板审核后生效
-        trust_hint: Some("CodeBuddy 需在会话内运行 /hooks 面板，审核外部修改的 hooks 后生效"),
+        // 官方文档写「外部修改的 hooks 需在 /hooks 面板审核后生效」，但本机实测
+        // （CodeBuddy Code CLI 5.14.0，2026-12-14）不成立：settings.json 里写进去的
+        // hooks 下一个回合就直接执行，配置里没有任何 trust/approved 字段，CodeBuddy
+        // 自己的日志里也没有审核记录。既然**启用即生效、没有需要用户做的事**，
+        // 就不再给卡片挂常驻的感叹号（那个图标是「需要你处理」的语义，留着会让人
+        // 以为还差一步没做完）。真出问题时走文档的排查清单：事件流无记录 →
+        // 会话内运行 /hooks 面板确认 hooks 已加载。
+        trust_hint: None,
         shape: HookShape::Nested,
         entry: command_entry,
         create_parent_dir: false,
@@ -2082,6 +2127,59 @@ mod tests {
     #[test]
     fn codebuddy_map_has_post_tooluse_tool_finished() {
         assert_eq!(codebuddy().event_kind("PostToolUse"), Some(EventKind::ToolFinished));
+    }
+
+    /// 卡片上的感叹号来自 `trust_hint`，它的语义是「有件事要你处理」。
+    /// CodeBuddy 实测启用即生效（见 `codebuddy()` 的注释），所以中英文都必须是 None；
+    /// 反过来钉住 TRAE 仍需那条提示，避免「顺手清理」把真有门槛的 agent 也一起静音。
+    #[test]
+    fn codebuddy_has_no_action_hint_but_trae_keeps_its() {
+        let adapter = codebuddy();
+        assert_eq!(adapter.trust_hint(bark_core::Lang::Zh), None);
+        assert_eq!(adapter.trust_hint(bark_core::Lang::En), None);
+        assert!(trae_code().trust_hint(bark_core::Lang::Zh).is_some());
+        assert!(trae_code().trust_hint(bark_core::Lang::En).is_some());
+    }
+
+    /// 回归网：CodeBuddy 回合结束 60 秒必到的 `idle_prompt` 通知不得再建一条「等待输入」。
+    ///
+    /// 实测记录见 `normalize` 的注释（2026-12-14，`~/.codebuddy/logs` 的 Stop → Notification
+    /// 相隔整 60 秒）。它晚于 `state::IDLE_ECHO_GRACE_MS`（10 秒），状态机无法把它判成回声，
+    /// 只能在归一化阶段整条丢掉；同时**不能**连带丢掉真要授权的 permission_prompt
+    /// （那条得继续升级成 PermissionRequired），也不能动 Claude Code 的同名正文通知。
+    #[test]
+    fn codebuddy_drops_idle_notification_but_keeps_permission_wait() {
+        let adapter = codebuddy();
+        assert!(adapter
+            .normalize("Notification", &json!({"notification_type": "idle_prompt", "message": "CodeBuddy is waiting for your input"}))
+            .is_none());
+        // 类型大小写/变体同样认
+        assert!(adapter
+            .normalize("Notification", &json!({"notification_type": "Idle_Prompt"}))
+            .is_none());
+        // 无类型（旧版载荷）时退回正文判断
+        assert!(adapter
+            .normalize("Notification", &json!({"message": "CodeBuddy is waiting for your input"}))
+            .is_none());
+        assert!(adapter.normalize("Notification", &json!({"message": "等待你的输入"})).is_none());
+
+        // 真要授权的通知照旧：升级成「需要确认」，不能跟着被吞
+        let ev = adapter
+            .normalize("Notification", &json!({"notification_type": "permission_prompt", "message": "CodeBuddy needs your permission to use Bash"}))
+            .expect("permission_prompt 必须留下");
+        assert_eq!(ev.kind, EventKind::PermissionRequired);
+        // 未知/其它类型的通知仍按「等待输入」（elicitation 等未来类型不丢）
+        let ev = adapter
+            .normalize("Notification", &json!({"notification_type": "elicitation_dialog"}))
+            .expect("未知通知类型不能被静默丢弃");
+        assert_eq!(ev.kind, EventKind::InputRequired);
+
+        // Claude Code 的空闲通知（无 notification_type、正文是 waiting for your input）
+        // 行为保持不变：它的提问等待没有别的信号，靠这条兜底（见 §1.11）。
+        let ev = claude_code()
+            .normalize("Notification", &json!({"message": "Claude is waiting for your input"}))
+            .expect("Claude Code 的空闲通知仍按等待输入");
+        assert_eq!(ev.kind, EventKind::InputRequired);
     }
 
     #[test]
