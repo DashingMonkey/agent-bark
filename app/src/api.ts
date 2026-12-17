@@ -704,7 +704,7 @@ export const api = {
 export const AGENT_NAMES: Record<string, string> = {
   "claude-code": "Claude Code",
   "trae-code": "TRAE",
-  codebuddy: "CodeBuddy",
+  codebuddy: "WorkBuddy Code",
   qoder: "Qoder",
   codex: "Codex",
   zcode: "ZCode",

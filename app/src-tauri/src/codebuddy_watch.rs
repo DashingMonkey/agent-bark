@@ -610,9 +610,9 @@ fn completion_message(text: &str, lang: bark_core::Lang) -> String {
         return truncate_chars(text, MAX_MESSAGE_CHARS);
     }
     match lang {
-        bark_core::Lang::Zh => "CodeBuddy 回合已完成（来自本地会话记录）".into(),
+        bark_core::Lang::Zh => "WorkBuddy Code 回合已完成（来自本地会话记录）".into(),
         bark_core::Lang::En => {
-            "CodeBuddy turn completed (from the local session transcript)".into()
+            "WorkBuddy Code turn completed (from the local session transcript)".into()
         }
     }
 }
@@ -1290,8 +1290,8 @@ mod tests {
 
     #[test]
     fn completion_message_falls_back_by_language() {
-        assert!(completion_message("", Lang::Zh).contains("CodeBuddy"));
-        assert!(completion_message("", Lang::En).contains("CodeBuddy"));
+        assert!(completion_message("", Lang::Zh).contains("WorkBuddy Code"));
+        assert!(completion_message("", Lang::En).contains("WorkBuddy Code"));
         assert_eq!(completion_message("done", Lang::Zh), "done");
     }
 

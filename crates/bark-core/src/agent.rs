@@ -23,6 +23,11 @@ pub enum AgentKind {
     /// 里写的就是 `--agent trae-code`，改 id 会让老配置的事件静默失效；
     /// 对外展示统一由 [`AgentKind::display_name`] 给出 "TRAE"。
     TraeCode,
+    /// CodeBuddy（2026-12-15 官方更名为 WorkBuddy Code，5.0）。
+    ///
+    /// 变体名与 id 都保留 `codebuddy`：已安装的 hooks（`~/.codebuddy/settings.json`）
+    /// 里写的就是 `--agent codebuddy`，CLI 二进制、配置目录、npm 包名也都没变；
+    /// 对外展示统一由 [`AgentKind::display_name`] 给出 "WorkBuddy Code"。
     CodeBuddy,
     Qoder,
     Codex,
@@ -122,7 +127,7 @@ impl AgentKind {
         match self {
             AgentKind::ClaudeCode => "Claude Code",
             AgentKind::TraeCode => "TRAE",
-            AgentKind::CodeBuddy => "CodeBuddy",
+            AgentKind::CodeBuddy => "WorkBuddy Code",
             // 国际版与国内版（Qoder CN）共用这一条：一般人不会同时装两个版本，
             // 装了也会一起写（与 TRAE 的「国际版 / 国内版」同样式）
             AgentKind::Qoder => "Qoder",

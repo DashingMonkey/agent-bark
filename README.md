@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/DashingMonkey/agent-bark/releases"><img src="https://img.shields.io/badge/下载-发布版本-6f6fff?style=flat-square" alt="下载发布版本" /></a>
-  <a href="https://github.com/DashingMonkey/agent-bark/releases"><img src="https://img.shields.io/badge/version-0.1.12-6f6fff?style=flat-square" alt="版本 0.1.12" /></a>
+  <a href="https://github.com/DashingMonkey/agent-bark/releases"><img src="https://img.shields.io/badge/version-0.1.13-6f6fff?style=flat-square" alt="版本 0.1.13" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b9b69?style=flat-square" alt="MIT 许可证" /></a>
   <img src="https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square" alt="Windows" />
 </p>
@@ -43,7 +43,7 @@
 
 | 接入方式 | Agent |
 | --- | --- |
-| Hook | Claude Code、TRAE、CodeBuddy、Qoder / Qoder CN、Codex、ZCode、Gemini CLI、Qwen Code、Factory Droid、Grok CLI、Cursor、Copilot CLI、Antigravity、Kimi Code |
+| Hook | Claude Code、TRAE、WorkBuddy Code、Qoder / Qoder CN、Codex、ZCode、Gemini CLI、Qwen Code、Factory Droid、Grok CLI、Cursor、Copilot CLI、Antigravity、Kimi Code |
 | 插件 | OpenCode、DeepSeek Harness |
 | 本地监控 | WorkBuddy、Kimi Work、豆包工作 |
 

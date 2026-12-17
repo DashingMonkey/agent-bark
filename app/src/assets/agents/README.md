@@ -10,7 +10,7 @@
 | claude-code.svg | claudecode-color | Claude Code |
 | trae.svg | trae-color（单色，currentColor；原 TraeWork 的黑白标） | TRAE（当前使用） |
 | trae-code.svg | trae-color（主色 #6DEC93，黑底方块衬底 + 绿标居中；官网现用样式） | TRAE 备选图标，暂未启用（官网若换回黑绿标时切它） |
-| codebuddy.svg | codebuddy-color | CodeBuddy |
+| codebuddy.svg | [workbuddy.ai 文档站头图](https://download.codebuddy.ai/web/docs/1edf0c5732535ad6bd5caaef14a666e0afd289dc/docs/static/logo.BweWEmB1.svg)（logo.BweWEmB1.svg）里的 60x60 图标；2026-12-15 CodeBuddy 更名 WorkBuddy Code，紫色姊妹标 | WorkBuddy Code |
 | qoder.svg | qoder-color | Qoder |
 | codex.svg | codex-color | Codex |
 | zcode.svg | zai（单色，currentColor） | ZCode（Z.ai 品牌标） |

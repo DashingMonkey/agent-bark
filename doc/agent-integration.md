@@ -18,7 +18,7 @@ Codex 的 `PreToolUse` 中，`request_user_input` / `request_user_input_async`�
 
 | 类型 | 做法 | 使用者 |
 | --- | --- | --- |
-| **Hook 型** | 写 agent 自己的 hooks 配置，事件点上 agent 执行 `"<AgentBark.exe>" hook --agent <id> --event <事件名>`，hook 进程读 stdin JSON 后上报 | Claude Code、TRAE、CodeBuddy、Qoder（含国内版 Qoder CN）、Codex、ZCode、Gemini CLI、Qwen Code、Factory Droid、Grok CLI、Cursor、Copilot CLI、Antigravity、Kimi Code（hooks 对 CLI / 桌面客户端 / VS Code 插件三个前端通用，共用同一份 config.toml） |
+| **Hook 型** | 写 agent 自己的 hooks 配置，事件点上 agent 执行 `"<AgentBark.exe>" hook --agent <id> --event <事件名>`，hook 进程读 stdin JSON 后上报 | Claude Code、TRAE、WorkBuddy Code、Qoder（含国内版 Qoder CN）、Codex、ZCode、Gemini CLI、Qwen Code、Factory Droid、Grok CLI、Cursor、Copilot CLI、Antigravity、Kimi Code（hooks 对 CLI / 桌面客户端 / VS Code 插件三个前端通用，共用同一份 config.toml） |
 | **插件型** | 生成插件文件并登记到宿主的插件配置里，插件内部直接 POST `/event` | OpenCode、DeepSeek Harness |
 | **监控型** | 轮询 agent 本地会话库（SQLite / JSONL），靠状态跃迁推断事件 | WorkBuddy、Kimi Work、豆包工作 |
 
@@ -51,7 +51,7 @@ Codex 的 `PreToolUse` 中，`request_user_input` / `request_user_input_async`�
 | Qoder | `SessionEnd`（实测） | 立即释放（run_aborted） |
 | ZCode | 本地日志推断（非官方，~1s） | 立即释放（run_aborted） |
 | Claude Code | `SessionEnd`（官方文档，未实测） | 退出会话时释放；中断后继续对话则刷新 |
-| CodeBuddy | `SessionEnd`（官方文档；未实测） | 同 Claude Code |
+| WorkBuddy Code（原 CodeBuddy） | `SessionEnd`（官方文档；未实测） | 同 Claude Code |
 | OpenCode | `session.error` 带 `MessageAbortedError`（社区插件实证，未实测） | 立即释放（run_aborted，其后的 idle 被压制） |
 | WorkBuddy | 回合 JSONL 的 assistant/incomplete + skipRun + `Interrupted by user`；运行中被归档也视为终止 | 下一轮轮询释放（约 5 秒） |
 | TRAE | **无官方事件**；补读本地 renderer.log 的 canceled 终态 | 秒级清除运行态；日志不可用时保留最后已知状态，可本地移除 |
@@ -132,7 +132,9 @@ Codex 的 `PreToolUse` 中，`request_user_input` / `request_user_input_async`�
 
 ---
 
-## 3. CodeBuddy
+## 3. WorkBuddy Code（原 CodeBuddy）
+
+> 2026-12-15 官方公告：CodeBuddy 更名为 **WorkBuddy Code**（5.0）。id 仍是 `codebuddy`，CLI 二进制（`codebuddy` / `cbc` / `codebuddy-code`）、配置目录 `~/.codebuddy`、环境变量 `CODEBUDDY_CONFIG_DIR` 均未变，所以路径与钩子配置全部沿用。以下记录里写「CodeBuddy」处指的是同一个产品的旧名。
 
 | 项 | 值 |
 | --- | --- |

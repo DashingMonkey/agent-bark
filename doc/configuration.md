@@ -314,7 +314,7 @@ pnpm tauri dev                # 开发模式（需要 vite 起在 5173）
 3. 想确认「前端确实内嵌了」：在 exe 里搜 `dist/assets/` 下的资源名（如 `assets/main-BlPIIZQF.js`），搜得到即已内嵌；
 4. 最彻底的一招：起一个假 dev server 占住 `127.0.0.1:5173`（只记日志），再启动 exe——如果它来请求这个端口，就说明是 dev 模式构建。
 
-- Hook 侧调试：设 `BARK_DEBUG=1`，hook 会在 stderr 打印上报结果（含失败原因，不含 token 明文）与 `transcript_path`（Codex/Qoder/CodeBuddy 的本地终态核验用）。
+- Hook 侧调试：设 `BARK_DEBUG=1`，hook 会在 stderr 打印上报结果（含失败原因，不含 token 明文）与 `transcript_path`（Codex/Qoder/WorkBuddy Code 的本地终态核验用）。
 - 「关于」页检查更新的联调：设 `BARK_UPDATE_REPO=owner/name` 可把两个平台的查询指到别的仓库（默认 `dashingmonkey/agent-bark`）——指到一个**已发过版本**的仓库就能验证「发现新版本 → 下载新版本」这条路径，不必等本仓库先发版。
 - 运行状态核验：每 5 分钟触发一次；托盘「检测运行状态」可立即触发。各 Agent 的数据库/日志监控继续使用原有秒级周期；Qoder 的回合失败核验（当前回合 transcript 的合成 API 错误）与 CodeBuddy 的漏收 Stop 核验（`transcript_path` 里显式 `status=completed` 的助手回答；IDE 的正文文件每秒重读、索引按 (size, mtime) 缓存，候选稳定 5 秒才收档）也按秒读取，主动核验时重读有限尾部。静默不再自动终止会话，`BARK_STALE_AFTER_MS` 已移除。来源不可用时保留最后已知状态。事件流中的「移除」只清除本地会话显示并重新对齐光效，不停止 Agent、不产生终态或通知；缓存心跳不会重新建档，新的真实活动可恢复显示。Kimi Work 与豆包工作降级分支在日志连续 5 分钟无增长后停止合成心跳，仍保留会话。显示上限为 64 条，满时保留已有会话并提示移除停滞条目。具体支持范围见 [agent-integration.md](agent-integration.md)。
 - Hook 进程的三条硬约束（见 `crates/bark-cli/src/lib.rs` 模块注释）：永远退出码 0；读 stdin 必须带超时；只读配置、绝不写盘。

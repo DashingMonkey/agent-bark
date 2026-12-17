@@ -6,12 +6,11 @@
  * 绝不盖住卡片，悬浮窗本体因此永不因详情而移动（根治贴边抖动）。
  */
 import { getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
-import { emitTo, listen } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import { initTheme } from "./theme";
 import { initI18n, locale, onLocaleChanged, t } from "./i18n";
 import { durationUnits } from "./session-time";
 import { placeTip } from "./widget-layout";
-import { dur, EASE, motion, stopAnims } from "./motion";
 import {
   hideRowTip, initRowTip, refreshRowTip, scheduleRowTip, scheduleTipHide,
   setRowTipLabels, tipHover, type RowTipLabels, type TipRequest,
@@ -22,28 +21,6 @@ const win = getCurrentWindow();
 
 function tipLabels(): RowTipLabels {
   return { ranFor: (d) => t("events.ranFor", { d }), units: durationUnits(locale()) };
-}
-
-let boxEl: HTMLElement | null = null;
-// 已显示的行键：同一行的就地更新（快照刷新 / 滚动 / 切语言）只重排，不重播「从行矩形长出」
-let shownKey: string | null = null;
-
-/** 详情从行自己的矩形长出来（模式 b/c）：圆角 5→8px，内容随面板一起放大 */
-function expandFromRow(box: HTMLElement, data: TipRequest, g: { x: number; y: number; width: number; height: number }) {
-  if (!motion()) return;
-  stopAnims(box, "bark-tip");
-  const dx = data.card.x - g.x;
-  const dy = data.card.y + data.rowTop - g.y;
-  const sx = data.card.width / g.width;
-  const sy = 32 / g.height; // 行高（子行 29 与 32 的差异在缩放上看不出来）
-  box.style.transformOrigin = "0 0";
-  box.animate(
-    [
-      { transform: `translate(${dx}px,${dy}px) scale(${sx},${sy})`, borderRadius: "5px", opacity: 0.6 },
-      { transform: "none", borderRadius: "8px", opacity: 1 },
-    ],
-    { duration: dur(260), easing: EASE, id: "bark-tip", fill: "both" },
-  );
 }
 
 initRowTip({
@@ -64,22 +41,9 @@ initRowTip({
     await win.setPosition(new LogicalPosition(g.x, g.y));
     if (!current()) return false;
     await win.show();
-    if (!current()) return false;
-    boxEl = box;
-    if (shownKey !== data.key) {
-      expandFromRow(box, data, g);
-      shownKey = data.key;
-    }
-    // 回报悬浮窗：卡片这时才压暗缩小（意图延时期间不压）
-    void emitTo("widget", "bark://tip-shown", true);
-    return true;
+    return current();
   },
-  close: async () => {
-    shownKey = null;
-    void emitTo("widget", "bark://tip-shown", false);
-    if (boxEl) stopAnims(boxEl, "bark-tip");
-    await win.hide();
-  },
+  close: async () => { await win.hide(); },
 });
 
 void Promise.all([

@@ -1102,9 +1102,6 @@ async function sendTipRow(row: HTMLElement) {
   // 也按全屏矩形钳位；其余按工作区
   const snap = dockSide === "top" && isMacOS() ? full : screen;
   const cardTop = cardEl.getBoundingClientRect().top;
-  // 详情显示期间卡片缩到 0.94（围绕中心，且有 220ms 过渡）：行偏移要除回**当前实际**
-  // 缩放系数，否则过渡窗口内量到的插值几何会被过度补偿，触发详情重排抖动
-  const cardScale = new DOMMatrixReadOnly(getComputedStyle(cardEl).transform).a || 1;
   // 几何取整：亚像素坐标会让详情侧「内容/几何未变」去重失效，触发无谓重排（1–2px 抖动）
   const req: TipRequest = {
     key: row.dataset.key ?? "",
@@ -1113,7 +1110,7 @@ async function sendTipRow(row: HTMLElement) {
     startedAt: Number(row.dataset.startedAt) || 0,
     card: { x: Math.round(position.x), y: Math.round(position.y), width: CARD_W, height: Math.round(expandedH) },
     screen: { x: Math.round(snap.x), y: Math.round(snap.y), width: Math.round(snap.width), height: Math.round(snap.height) },
-    rowTop: Math.round((row.getBoundingClientRect().top - cardTop) / cardScale),
+    rowTop: Math.round(row.getBoundingClientRect().top - cardTop),
   };
   void emitTo(TIP_LABEL, "bark://tip-row", req);
 }
@@ -1444,11 +1441,6 @@ void Promise.all([
       requestEdge(false);
     }
     replayRowHover(e.payload);
-  }),
-  // 详情窗真的显示/收起时回报：卡片随之缩到 0.94 并压暗 30%（模式 c）。
-  // 由 tip 侧在落位成功后回报，意图延时（220ms）期间不压，避免「还没显示就先暗」
-  listen<boolean>("bark://tip-shown", (e) => {
-    cardEl.classList.toggle("tip-open", !!e.payload);
   }),
 ]).then(consumeTrayReveal).catch((e) => console.warn("订阅悬浮窗事件失败：", e));
 void loadSessions().catch((e) => console.warn("拉取会话快照失败：", e));
