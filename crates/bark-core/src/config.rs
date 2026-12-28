@@ -157,7 +157,7 @@ impl Default for RulesConfig {
 /// 通知被「无限聚合」。load() 与使用方（state.rs）都按此夹取。
 pub const MAX_AGGREGATE_WINDOW_MS: u64 = 10 * 60 * 1000;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelsConfig {
     /// Bark (iOS) 推送
@@ -168,7 +168,7 @@ pub struct ChannelsConfig {
 
 // 渠道配置带 struct 级 serde default：用户手改 config.json 漏掉 url/method
 // 等键时按默认值补齐，而不是让整份配置解析失败。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarkChannelConfig {
     pub enabled: bool,
@@ -176,7 +176,7 @@ pub struct BarkChannelConfig {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebhookChannelConfig {
     pub enabled: bool,

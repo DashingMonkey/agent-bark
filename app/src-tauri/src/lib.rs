@@ -138,8 +138,7 @@ pub fn run() {
                 }
             }
 
-            let state = AppState::new(config, config_path);
-            state.set_config_error(config_error);
+            let state = AppState::new_with_config_error(config, config_path, config_error);
             state::spawn_keepalive_watch(state.clone());
 
             // 事件管道（server 需在 Tauri 的 async runtime 中启动）
@@ -167,67 +166,54 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(state::run_pipeline(rx, handle, state.clone()));
 
-            // 补投 daemon 离线期间落盘的事件（hook 兜底路径写入的）
-            // B5：通道容量 256 < PENDING_CAP 500，try_send 失败时把剩余事件
-            // requeue 回 pending.jsonl，否则事件静默丢失。
-            // §1.16：drain 之后**不删** pending.jsonl.draining* 文件——此刻事件只在
-            // 内存里，先删后投的崩溃窗口会丢事件。语义是**至少一次投递 + daemon id
-            // 去重**（RecentIds 的 seen-ids 持久化，见 state.rs）：投递全部处置完
-            // （全部 try_send 成功，或剩余 requeue 写回 pending.jsonl）之后才 ack 删除；
-            // 中途崩溃则残留 draining 文件被下次 drain 重复回放，重复事件由 id 去重吞掉。
-            let drained = bark_cli::drain_pending();
-            let mut overflow_at = None;
-            for (i, ev) in drained.events.iter().enumerate() {
-                if tx.try_send(ev.clone()).is_err() {
-                    overflow_at = Some(i);
-                    break;
-                }
-            }
-            let mut can_ack = true;
-            if let Some(i) = overflow_at {
-                tracing::warn!("补投通道已满，{} 条事件写回 pending.jsonl 等待下次启动", drained.events.len() - i);
-                if let Err(e) = bark_cli::requeue_pending(&drained.events[i..]) {
-                    tracing::warn!("补投写回失败，保留原始文件供下次重试: {e}");
-                    can_ack = false;
-                }
-            }
-            // 全部入队或剩余事件成功写回后，只确认本批次读取成功的文件。
-            if can_ack {
-                bark_cli::ack_drained(drained);
-            }
+            // 配置损坏时只保留诊断界面：不消费离线补投队列（hook 正是因为配置损坏
+            // 才落盘待修好后补投），也不按默认配置开启用量采集或后台监控。
+            if state.config_error().is_none() {
+                // 补投 daemon 离线期间落盘的事件（hook 兜底路径写入的）
+                // B5：通道容量 256 < PENDING_CAP 500，try_send 失败时把剩余事件
+                // requeue 回 pending.jsonl，否则事件静默丢失。
+                // §1.16：drain 之后**不删** pending.jsonl.draining* 文件——此刻事件只在
+                // 内存里，先删后投的崩溃窗口会丢事件。语义是**至少一次投递 + daemon id
+                // 去重**（RecentIds 的 seen-ids 持久化，见 state.rs）：投递全部处置完
+                // （全部 try_send 成功，或剩余 requeue 写回 pending.jsonl）之后才 ack 删除；
+                // 中途崩溃则残留 draining 文件被下次 drain 重复回放，重复事件由 id 去重吞掉。
+                replay_pending_on_startup(&state, &tx, bark_cli::drain_pending, bark_cli::requeue_pending, bark_cli::ack_drained);
 
-            // 启动对齐：已开启的接入一律刷新一遍（并自愈被冲掉/漂移的 hook 与插件），
-            // 这样「升级应用 → 重启应用」就能把新版的生成产物（如 DSH 插件）刷到用户机器上；
-            // 配置读不了时保留接入开关，原因交给 UI 展示。
-            // 完成 hook 对齐后，再启动监控型适配器。
-            let warnings = state::sync_hook_integrations(&state);
-            if !warnings.is_empty() {
-                for w in &warnings {
-                    if w.informational {
-                        tracing::info!("启动对齐[{}]: {}", w.agent, w.message);
-                    } else {
-                        tracing::warn!("启动对齐[{}]: {}", w.agent, w.message);
+                // 启动对齐：已开启的接入一律刷新一遍（并自愈被冲掉/漂移的 hook 与插件），
+                // 这样「升级应用 → 重启应用」就能把新版的生成产物（如 DSH 插件）刷到用户机器上；
+                // 配置读不了时保留接入开关，原因交给 UI 展示。
+                // 完成 hook 对齐后，再启动监控型适配器。
+                let warnings = state::sync_hook_integrations(&state);
+                if !warnings.is_empty() {
+                    for w in &warnings {
+                        if w.informational {
+                            tracing::info!("启动对齐[{}]: {}", w.agent, w.message);
+                        } else {
+                            tracing::warn!("启动对齐[{}]: {}", w.agent, w.message);
+                        }
                     }
                 }
+                state.set_startup_warnings(warnings);
+
+                // 回合终态看门狗（非官方）：这些来源的明确终态不一定走 hook——ZCode 的
+                // 中断/致命失败、Codex/Qoder 的额度类失败、CodeBuddy 漏收的 Stop，都只能
+                // 从本地日志/transcript 补。必须在 sync_watchers 之前：那一步会拿走 tx 的
+                // 所有权。
+                abort_watch::spawn(state.clone(), tx.clone());
+                antigravity_watch::spawn(state.clone(), tx.clone());
+                codebuddy_watch::spawn(state.clone(), tx.clone());
+                codex_watch::spawn(state.clone(), tx.clone());
+                qoder_watch::spawn(state.clone(), tx.clone());
+                trae_abort_watch::spawn(state.clone(), tx.clone());
+
+                // 监控型 adapter
+                state::sync_watchers(tx, &state);
+
+                // Token 用量采集（独立通道；开关关闭时 sync 内部不起线程）
+                usage_collect::sync(&state);
+            } else {
+                tracing::warn!("配置文件损坏，已跳过补投队列消费与可选后台采集，请修复配置后重启应用");
             }
-            state.set_startup_warnings(warnings);
-
-            // 回合终态看门狗（非官方）：这些来源的明确终态不一定走 hook——ZCode 的
-            // 中断/致命失败、Codex/Qoder 的额度类失败、CodeBuddy 漏收的 Stop，都只能
-            // 从本地日志/transcript 补。必须在 sync_watchers 之前：那一步会拿走 tx 的
-            // 所有权。
-            abort_watch::spawn(state.clone(), tx.clone());
-            antigravity_watch::spawn(state.clone(), tx.clone());
-            codebuddy_watch::spawn(state.clone(), tx.clone());
-            codex_watch::spawn(state.clone(), tx.clone());
-            qoder_watch::spawn(state.clone(), tx.clone());
-            trae_abort_watch::spawn(state.clone(), tx.clone());
-
-            // 监控型 adapter
-            state::sync_watchers(tx, &state);
-
-            // Token 用量采集（独立通道；开关关闭时 sync 内部不起线程）
-            usage_collect::sync(&state);
 
             // 悬浮窗：开关开着就按记住的位置建窗（sync 内部会派发到主线程）
             widget::sync(&app.handle(), &state);
@@ -329,6 +315,87 @@ pub(crate) fn show_main(app: &tauri::AppHandle) {
         let _ = win.set_focus();
         // 托盘 / 悬浮窗双击 / 二次启动唤出：前端监听后落到第一个可见菜单
         let _ = app.emit("bark://panel-shown", ());
+    }
+}
+
+/// 启动时补投离线事件：配置损坏时直接短路（保留 `pending.jsonl` 给修好重启后补投）。
+fn replay_pending_on_startup<D, R, A>(
+    state: &AppState,
+    tx: &mpsc::Sender<NormalizedEvent>,
+    drain: D,
+    requeue: R,
+    ack: A,
+) where
+    D: FnOnce() -> bark_cli::DrainedPending,
+    R: FnOnce(&[NormalizedEvent]) -> std::io::Result<()>,
+    A: FnOnce(bark_cli::DrainedPending),
+{
+    if state.config_error().is_some() {
+        return;
+    }
+    let drained = drain();
+    let mut overflow_at = None;
+    for (i, ev) in drained.events.iter().enumerate() {
+        if tx.try_send(ev.clone()).is_err() {
+            overflow_at = Some(i);
+            break;
+        }
+    }
+    let mut can_ack = true;
+    if let Some(i) = overflow_at {
+        tracing::warn!("补投通道已满，{} 条事件写回 pending.jsonl 等待下次启动", drained.events.len() - i);
+        if let Err(e) = requeue(&drained.events[i..]) {
+            tracing::warn!("补投写回失败，保留原始文件供下次重试: {e}");
+            can_ack = false;
+        }
+    }
+    // 全部入队或剩余事件成功写回后，只确认本批次读取成功的文件。
+    if can_ack {
+        ack(drained);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn broken_config_skips_usage_and_preserves_pending_queue() {
+        // 默认配置下 token_monitor.enabled == true；配置损坏时必须保持停用，
+        // 且不得启动用量采集线程、不得消费/删除补投文件。
+        let cfg = bark_core::BarkConfig::default();
+        assert!(cfg.token_monitor.enabled);
+        let state = AppState::new_with_config_error(
+            cfg,
+            std::path::PathBuf::from("broken-config.json"),
+            Some("invalid json".into()),
+        );
+        assert!(!state.usage.is_enabled(), "配置损坏时不得按默认策略打开用量库");
+        usage_collect::sync(&state);
+        assert!(
+            state.usage_thread.lock().unwrap().is_none(),
+            "配置损坏时不得启动用量采集线程"
+        );
+
+        let (tx, mut rx) = mpsc::channel::<NormalizedEvent>(16);
+        let drained_called = AtomicBool::new(false);
+        let acked_called = AtomicBool::new(false);
+        replay_pending_on_startup(
+            &state,
+            &tx,
+            || {
+                drained_called.store(true, Ordering::SeqCst);
+                bark_cli::DrainedPending::default()
+            },
+            |_| Ok(()),
+            |_| {
+                acked_called.store(true, Ordering::SeqCst);
+            },
+        );
+        assert!(!drained_called.load(Ordering::SeqCst), "配置损坏时不得读取/移除补投队列");
+        assert!(!acked_called.load(Ordering::SeqCst), "配置损坏时不得确认删除补投文件");
+        assert!(rx.try_recv().is_err());
     }
 }
 

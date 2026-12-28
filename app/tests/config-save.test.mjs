@@ -84,3 +84,118 @@ test("cached settings pages only submit their own sections", async () => {
   assert.equal(saved.widget.x, 35);
   assert.equal(saved.widget.pinned, false);
 });
+
+test("webhook test sends unsaved method and ignores stale response after edit", async () => {
+  const testCalls = [];
+  const resolvers = {};
+  const api = {
+    getConfig: async () => ({
+      channels: {
+        bark: { enabled: true, url: "https://bark.example/key" },
+        webhook: { enabled: true, url: "https://a.example/hook", method: "POST", template: '{"event":"{event}"}' },
+      },
+    }),
+    testChannel: (channel, url, template, method) => {
+      testCalls.push({ channel, url, template, method });
+      return new Promise((resolve) => {
+        resolvers[channel] = resolve;
+      });
+    },
+  };
+  const view = page("ChannelsPage", api, [
+    "load",
+    "test",
+    "setWebhookMethod",
+    "setWebhookUrl",
+    "testResult",
+    "testing",
+  ]);
+  await view.load();
+
+  // Bark 与 Webhook 并发测试：两路 testing 状态互不干扰
+  const barkPending = view.test("bark");
+  assert.equal(view.testing.bark, true);
+
+  // 未保存切换为 GET 后直接测试：必须把当前 GET 方法传给后端
+  view.setWebhookMethod("GET");
+  const webhookPending = view.test("webhook");
+  assert.equal(view.testing.bark, true, "发起 Webhook 测试不得解除 Bark 的禁用态");
+  assert.equal(view.testing.webhook, true);
+  assert.equal(testCalls.length, 2);
+  assert.equal(testCalls[1].method, "GET");
+  assert.equal(testCalls[1].url, "https://a.example/hook");
+
+  // 请求仍在途时把 URL 从 A 改为 B：旧响应稍后返回不得显示在 B 下方
+  view.setWebhookUrl("https://b.example/hook");
+  assert.equal(view.testing.webhook, false);
+  assert.equal(view.testing.bark, true, "修改 Webhook 不得影响在途 Bark 测试状态");
+  resolvers.webhook();
+  await webhookPending;
+  assert.equal(view.testResult.webhook, undefined, "旧地址的测试结果不得覆盖新地址");
+
+  resolvers.bark();
+  await barkPending;
+  assert.equal(view.testing.bark, false);
+  assert.equal(view.testResult.bark?.ok, true);
+});
+
+test("edits made while save is in flight keep dirty=true on ChannelsPage and SettingsPage", async () => {
+  let resolveChannelsSave;
+  const channelsSubmitted = [];
+  const channelsView = page(
+    "ChannelsPage",
+    {
+      getConfig: async () => ({
+        channels: { bark: { enabled: true, url: "https://a.example" }, webhook: null },
+      }),
+      saveConfig: (patch) => {
+        channelsSubmitted.push(JSON.parse(JSON.stringify(patch)));
+        return new Promise((resolve) => {
+          resolveChannelsSave = resolve;
+        });
+      },
+    },
+    ["load", "save", "setBarkUrl", "dirty", "config"],
+  );
+  await channelsView.load();
+  channelsView.setBarkUrl("https://b.example");
+  assert.equal(channelsView.dirty.value, true);
+  const channelsSaving = channelsView.save();
+  // 保存尚未返回前继续编辑成 C
+  channelsView.setBarkUrl("https://c.example");
+  resolveChannelsSave();
+  await channelsSaving;
+  assert.equal(channelsSubmitted[0].channels.bark.url, "https://b.example");
+  assert.equal(channelsView.config.value.channels.bark.url, "https://c.example");
+  assert.equal(channelsView.dirty.value, true, "保存期间的新编辑必须继续标记未保存");
+
+  let resolveSettingsSave;
+  const settingsSubmitted = [];
+  const settingsView = page(
+    "SettingsPage",
+    {
+      getConfig: async () => ({
+        rules: { aggregate_window_ms: 1500, quiet_hours: [] },
+        language: "zh",
+        token_monitor: { enabled: true },
+      }),
+      diagnostics: async () => ({}),
+      saveConfig: (patch) => {
+        settingsSubmitted.push(JSON.parse(JSON.stringify(patch)));
+        return new Promise((resolve) => {
+          resolveSettingsSave = resolve;
+        });
+      },
+    },
+    ["load", "save", "dirty", "config"],
+  );
+  await settingsView.load();
+  settingsView.config.value.rules.aggregate_window_ms = 2000;
+  const settingsSaving = settingsView.save();
+  // 保存期间继续改为 3000
+  settingsView.config.value.rules.aggregate_window_ms = 3000;
+  resolveSettingsSave();
+  await settingsSaving;
+  assert.equal(settingsSubmitted[0].rules.aggregate_window_ms, 2000);
+  assert.equal(settingsView.dirty.value, true, "通知规则页保存期间的新编辑必须继续标记未保存");
+});

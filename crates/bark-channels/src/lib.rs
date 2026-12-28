@@ -365,22 +365,44 @@ impl Channel for BarkChannel {
 
 pub struct WebhookChannel(pub WebhookChannelConfig);
 
+/// 校验 POST/非 GET 的 Webhook 模板是否能渲染出合法 JSON。
+/// 使用固定无敏感占位样本，不引入真实项目名或消息正文；同时捕获语法错误
+/// （如多余逗号）和把占位符放在键位/裸值位（如 `{"k": {body}}`）的写法。
+pub fn validate_webhook_template(template: &str) -> anyhow::Result<()> {
+    if template.trim().is_empty() {
+        anyhow::bail!("webhook 模板不能为空（非 GET 方法需要合法 JSON 模板）");
+    }
+    let probe = Notification {
+        title: "t".into(),
+        body: "b".into(),
+        event: EventKind::RunCompleted,
+        agent: "a".into(),
+        project: Some("p".into()),
+    };
+    let rendered = render_webhook_template(template, &probe);
+    validated_body(rendered).map(|_| ())
+}
+
+fn render_webhook_template(template: &str, n: &Notification) -> String {
+    render_template(
+        template,
+        &[
+            ("{title}", &escape_json(&n.title)),
+            ("{body}", &escape_json(&n.body)),
+            ("{agent}", &escape_json(&n.agent)),
+            // {event} 渲染成**裸** snake_case 枚举名（run_completed）再转义。
+            // 旧实现把 serde_json::to_string 的产物（带引号的 "run_completed"）
+            // 整体再 escape_json，模板里出现 \"run_completed\"——值里带字面引号
+            // 与反斜杠，下游解析出的事件名对不上任何枚举（双重转义缺陷）。
+            ("{event}", &escape_json(&bare_event_name(&n.event))),
+            ("{project}", &escape_json(&n.project.clone().unwrap_or_default())),
+        ],
+    )
+}
+
 impl WebhookChannel {
     fn render(&self, n: &Notification) -> String {
-        render_template(
-            &self.0.template,
-            &[
-                ("{title}", &escape_json(&n.title)),
-                ("{body}", &escape_json(&n.body)),
-                ("{agent}", &escape_json(&n.agent)),
-                // {event} 渲染成**裸** snake_case 枚举名（run_completed）再转义。
-                // 旧实现把 serde_json::to_string 的产物（带引号的 "run_completed"）
-                // 整体再 escape_json，模板里出现 \"run_completed\"——值里带字面引号
-                // 与反斜杠，下游解析出的事件名对不上任何枚举（双重转义缺陷）。
-                ("{event}", &escape_json(&bare_event_name(&n.event))),
-                ("{project}", &escape_json(&n.project.clone().unwrap_or_default())),
-            ],
-        )
+        render_webhook_template(&self.0.template, n)
     }
 }
 
@@ -396,26 +418,14 @@ fn bare_event_name(kind: &EventKind) -> String {
     }
 }
 
-/// 渲染后的 body 必须是合法 JSON；不是则**降级**为固定结构的安全 body 再发送。
-///
-/// 为什么：`escape_json` 只适配「占位符落在 JSON 字符串内」的上下文，用户自写模板
-/// 把 `{body}` 放在键位/裸值位（如 `{"k": {body}}`）时渲染结果会破坏 JSON 结构
-/// （footgun）。与其把非法 body 发给 webhook 收 4xx/5xx 静默丢通知，不如降级成
-/// `{"title","body","agent"}` 三字段的安全 body——通知内容不丢，结构合法。
-/// 常见的模板写错是持续性配置问题，warn 只打一次（不刷日志），修好模板前每次
-/// 通知都走安全 body。
-fn validated_body(rendered: String, n: &Notification) -> String {
+/// 渲染后的 body 必须是合法 JSON；否则中止该条推送并返回错误，**绝不降级**为含
+/// title/body/agent 的默认结构（避免仅打算发 `{event}` 的模板写错时意外外发项目名与正文，
+/// 也避免测试按钮在无效模板下误报成功）。错误消息不携带渲染后的正文内容。
+fn validated_body(rendered: String) -> anyhow::Result<String> {
     if serde_json::from_str::<serde_json::Value>(&rendered).is_ok() {
-        return rendered;
+        return Ok(rendered);
     }
-    static WARN_INVALID_TEMPLATE: std::sync::Once = std::sync::Once::new();
-    WARN_INVALID_TEMPLATE.call_once(|| {
-        tracing::warn!(
-            "webhook 模板渲染结果不是合法 JSON（常见于把 {{body}} 等占位符放在键位/裸值位），\
-             已降级为固定安全 body 发送；请修正 template"
-        );
-    });
-    serde_json::json!({ "title": &n.title, "body": &n.body, "agent": &n.agent }).to_string()
+    anyhow::bail!("webhook 模板渲染结果不是合法 JSON（请检查语法，或确保占位符位于 JSON 字符串引号内）")
 }
 
 /// 模板渲染：**单遍扫描**替换占位符。
@@ -467,8 +477,8 @@ impl Channel for WebhookChannel {
             let url = format!("{}{}title={}&body={}", self.0.url, sep(&self.0.url), urlencode(&n.title), urlencode(&n.body));
             client.get(url)
         } else {
-            // 渲染后先校验 JSON，失败降级安全 body（模板把 {body} 放键位的 footgun）
-            let body = validated_body(self.render(n), n);
+            // 渲染后先校验 JSON，失败直接拒发（不降级替换默认 body，避免意外外发未选中字段）
+            let body = validated_body(self.render(n))?;
             client
                 .request(reqwest::Method::from_bytes(method.as_bytes())?, &self.0.url)
                 .header("content-type", "application/json")
@@ -653,41 +663,50 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_render_degrades_to_safe_body() {
-        // footgun：用户把 {body} 放在键位/裸值位，渲染结果不是合法 JSON →
-        // 降级为 {"title","body","agent"} 安全 body，而不是把坏 JSON 发给 webhook
-        let cfg = WebhookChannelConfig {
-            enabled: true,
-            url: "https://example.com/hook".into(),
-            method: "POST".into(),
-            template: r#"{"k": {body}}"#.into(),
-        };
-        let ch = WebhookChannel(cfg);
+    fn invalid_json_render_aborts_without_sending_or_leaking_body() {
+        // 仅打算发 {event} 但模板有语法错误（如多余逗号或裸占位符）：
+        // 必须拒发且不发任何 HTTP 请求，也不把敏感正文带入错误提示。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
         let n = Notification {
-            title: "标题".into(),
-            body: "正文".into(),
+            title: "秘密标题".into(),
+            body: "secret-project-name\n机密代码内容".into(),
             event: EventKind::RunCompleted,
             agent: "claude-code".into(),
-            project: None,
+            project: Some("secret-project-name".into()),
         };
-        let rendered = ch.render(&n);
-        assert!(serde_json::from_str::<serde_json::Value>(&rendered).is_err(), "前置：渲染结果确实不是 JSON");
-        let body = validated_body(rendered, &n);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["title"], "标题");
-        assert_eq!(v["body"], "正文");
-        assert_eq!(v["agent"], "claude-code");
+
+        for bad_tpl in [r#"{"event": "{event}",}"#, r#"{"k": {body}}"#, "   "] {
+            assert!(validate_webhook_template(bad_tpl).is_err(), "无效模板应被校验拦下: {bad_tpl}");
+            let cfg = WebhookChannelConfig {
+                enabled: true,
+                url: format!("http://{addr}/hook"),
+                method: "POST".into(),
+                template: bad_tpl.into(),
+            };
+            let err = WebhookChannel(cfg).send(&n).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("secret-project-name"), "错误提示不能泄漏项目名: {msg}");
+            assert!(!msg.contains("机密代码内容"), "错误提示不能泄漏正文: {msg}");
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "无效模板绝不能发起 HTTP 请求"
+            );
+        }
 
         // 合法渲染原样透传，不多做一次序列化（键序/转义不被改动）
+        let good_tpl = r#"{"text": "{body}"}"#;
+        assert!(validate_webhook_template(good_tpl).is_ok());
         let cfg = WebhookChannelConfig {
             enabled: true,
             url: "https://example.com/hook".into(),
             method: "POST".into(),
-            template: r#"{"text": "{body}"}"#.into(),
+            template: good_tpl.into(),
         };
-        let ch = WebhookChannel(cfg);
-        let rendered = ch.render(&n);
-        assert_eq!(validated_body(rendered.clone(), &n), rendered);
+        let rendered = WebhookChannel(cfg).render(&n);
+        assert_eq!(validated_body(rendered.clone()).unwrap(), rendered);
     }
 
     #[test]

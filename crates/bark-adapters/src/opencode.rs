@@ -81,21 +81,28 @@ const KIND_MAP = {{
  * 会永久挂起——OpenCode 若串行 await 插件回调，会拖住事件管线乃至回合收尾
  * （§1.10；与 dsh 生成插件同款防御，常量命名也一致）。 */
 const POST_TIMEOUT_MS = 2000;
+const TERMINAL_RETRY_ATTEMPTS = 5;
+const TERMINAL_RETRY_BASE_MS = 1000;
+const TERMINAL_RETRY_MAX_MS = 16000;
 
-async function post(type, payload) {{
+function buildBody(type, payload) {{
+  const p = payload ?? {{}};
+  const body = {{
+    id: (globalThis.crypto?.randomUUID?.() ?? `${{Date.now()}}-${{Math.random()}}`),
+    agent: "opencode",
+    type,
+    session_id: p.sessionID ?? "",
+    cwd: p.cwd ?? "",
+    message: p.message ?? "",
+    is_subagent: p.is_subagent === true,
+    timestamp: Date.now(),
+  }};
+  if (p.tool_name) body.tool_name = p.tool_name;
+  return body;
+}}
+
+async function deliver(body) {{
   try {{
-    const p = payload ?? {{}};
-    const body = {{
-      id: (globalThis.crypto?.randomUUID?.() ?? `${{Date.now()}}-${{Math.random()}}`),
-      agent: "opencode",
-      type,
-      session_id: p.sessionID ?? "",
-      cwd: p.cwd ?? "",
-      message: p.message ?? "",
-      is_subagent: p.is_subagent === true,
-      timestamp: Date.now(),
-    }};
-    if (p.tool_name) body.tool_name = p.tool_name;
     const options = {{
       method: "POST",
       headers: {{ "content-type": "application/json", "x-bark-token": TOKEN }},
@@ -105,10 +112,79 @@ async function post(type, payload) {{
     if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {{
       options.signal = AbortSignal.timeout(POST_TIMEOUT_MS);
     }}
-    await fetch(ENDPOINT, options);
+    const res = await fetch(ENDPOINT, options);
+    const status = res && typeof res.status === "number" ? res.status : 0;
+    res?.body?.cancel?.().catch?.(() => {{}});
+    const ok = status >= 200 && status < 300;
+    const retryable = !ok && (status === 0 || status >= 500 || status === 408 || status === 429);
+    return {{ ok, retryable }};
   }} catch {{
     // daemon 未运行 / 超时 / 瞬时失败都静默，绝不阻塞 OpenCode
+    return {{ ok: false, retryable: true }};
   }}
+}}
+
+async function post(type, payload) {{
+  await deliver(buildBody(type, payload));
+}}
+
+// sessionID → 待重投的终态任务（队列满 503 或瞬时网络异常时按指数退避重试，复用同一事件 id）
+const pendingTerminal = new Map();
+
+function retryDelay(attempt) {{
+  return Math.min(TERMINAL_RETRY_MAX_MS, TERMINAL_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1));
+}}
+
+function cancelPendingTerminal(sid) {{
+  if (!sid) return;
+  const job = pendingTerminal.get(sid);
+  if (!job) return;
+  if (job.timer !== null) clearTimeout(job.timer);
+  pendingTerminal.delete(sid);
+}}
+
+async function retryTerminal(sid) {{
+  const job = pendingTerminal.get(sid);
+  if (!job) return;
+  job.timer = null;
+  const res = await deliver(job.body);
+  if (pendingTerminal.get(sid) !== job) return;
+  if (res.ok || !res.retryable || job.attempt >= TERMINAL_RETRY_ATTEMPTS) {{
+    pendingTerminal.delete(sid);
+    return;
+  }}
+  job.attempt += 1;
+  job.timer = setTimeout(() => {{
+    void retryTerminal(sid);
+  }}, retryDelay(job.attempt));
+  job.timer?.unref?.();
+}}
+
+async function postTerminal(type, payload) {{
+  const body = buildBody(type, payload);
+  const sid = body.session_id;
+  if (!sid) {{
+    await deliver(body);
+    return;
+  }}
+  cancelPendingTerminal(sid);
+  const job = {{ body, attempt: 0, timer: null }};
+  pendingTerminal.set(sid, job);
+  if (pendingTerminal.size > 500) {{
+    const oldestKey = pendingTerminal.keys().next().value;
+    if (oldestKey !== sid) cancelPendingTerminal(oldestKey);
+  }}
+  const res = await deliver(body);
+  if (pendingTerminal.get(sid) !== job) return;
+  if (res.ok || !res.retryable) {{
+    pendingTerminal.delete(sid);
+    return;
+  }}
+  job.attempt = 1;
+  job.timer = setTimeout(() => {{
+    void retryTerminal(sid);
+  }}, retryDelay(1));
+  job.timer?.unref?.();
 }}
 
 // —— 会话级缓存（全部有界，防长期驻留的插件进程内存增长）——
@@ -143,14 +219,21 @@ function isSettledPermission(payload) {{
   return false;
 }}
 
+function dispatchDetail(eventName, p) {{
+  if (eventName === "session.status") return String(p.status?.type ?? "");
+  if (eventName === "session.error") return isAbort(p) ? "abort" : "error";
+  if (eventName === "message.part.updated") return `${{p.part?.id ?? ""}}\u0000${{p.part?.state?.status ?? ""}}`;
+  if (eventName === "permission.updated") return `${{p.id ?? p.permissionID ?? ""}}\u0000${{p.status ?? p.state ?? ""}}`;
+  return "";
+}}
+
 /**
- * (事件名, 会话) 200ms 去抖（§2.14a）：插件同时挂了通用 `event` 回调与逐事件键，
- * 某些版本若双派发，同一事件会被 POST 两次且**每次 id 都是新的**（绕过 daemon 的
- * id 去重）→ 双通知。这里在入口按 (事件名, 会话) 去抖。代价：同一会话 200ms 内的
- * 同名事件只报一条（工具心跳是提示性的，少一条不影响正确性；终态双发才是灾难）。
+ * (事件名, 会话, 状态/部件细节) 200ms 去抖（§2.14a）：插件同时挂了通用 `event` 回调与
+ * 逐事件键，某些版本若双派发，同一事件会被 POST 两次且**每次 id 都是新的**（绕过 daemon
+ * 的 id 去重）→ 双通知。纳入状态值与部件态，避免 idle → busy 快速切换（<200ms）被误杀。
  */
-function isDuplicateDispatch(eventName, sid) {{
-  const key = `${{eventName}}\u0000${{sid}}`;
+function isDuplicateDispatch(eventName, sid, detail = "") {{
+  const key = `${{eventName}}\u0000${{sid}}\u0000${{detail}}`;
   const now = Date.now();
   const prev = recentDispatch.get(key);
   if (prev !== undefined && now - prev < 200) return true;
@@ -192,8 +275,8 @@ async function handle(eventName, payload) {{
   const sid = p.sessionID ?? p.info?.id ?? p.part?.sessionID ?? "";
   const cwd = sid ? (dirs.get(sid) ?? "") : "";
   const sub = subSessions.has(sid);
-  // 双通道分发去抖（§2.14a）：sid 解析完就判，重复派发直接丢弃
-  if (isDuplicateDispatch(eventName, sid)) return;
+  // 双通道分发去抖（§2.14a）：sid 与状态细节解析完就判，重复派发直接丢弃，真实状态切换放行
+  if (isDuplicateDispatch(eventName, sid, dispatchDetail(eventName, p))) return;
 
   // 中止检测：用户 Esc 取消回合时 OpenCode 走 session.error，错误名为
   // MessageAbortedError（社区插件 opencode-auto-resume 以同名错误判定 ESC 取消）。
@@ -202,26 +285,29 @@ async function handle(eventName, payload) {{
   // 匹配不上就按原样走 run_failed，最坏情况 = 旧行为。
   if (eventName === "session.error") {{
     turnOpen.delete(sid);
+    recentDispatch.delete(`session.status\u0000${{sid}}\u0000busy`);
+    recentDispatch.delete(`session.idle\u0000${{sid}}\u0000`);
     if (isAbort(p)) {{
       const now = Date.now();
       if (sid) {{
         recentAbort.set(sid, now);
         capBounded(recentAbort, 500);
       }}
-      await post("run_aborted", {{ sessionID: sid, cwd, is_subagent: sub }});
+      await postTerminal("run_aborted", {{ sessionID: sid, cwd, is_subagent: sub }});
       return;
     }}
-    await post("run_failed", {{ sessionID: sid, cwd, is_subagent: sub, message: p.error?.data?.message ?? p.error?.message ?? "" }});
+    await postTerminal("run_failed", {{ sessionID: sid, cwd, is_subagent: sub, message: p.error?.data?.message ?? p.error?.message ?? "" }});
     return;
   }}
   // 中止后的 session.idle 压制掉：回合被取消后会话同样转入空闲，
   // 不压制的话中止（已中止）会紧跟一条绿色「任务完成」，谎报跑完
   if (eventName === "session.idle") {{
     turnOpen.delete(sid);
+    recentDispatch.delete(`session.status\u0000${{sid}}\u0000busy`);
     if (sid && recentAbort.has(sid)) {{
       return;
     }}
-    await post("run_completed", {{ sessionID: sid, cwd, is_subagent: sub }});
+    await postTerminal("run_completed", {{ sessionID: sid, cwd, is_subagent: sub }});
     return;
   }}
   // 心跳一：session.status busy = 回合开始 →「思考中」。一回合只发一条：
@@ -230,11 +316,17 @@ async function handle(eventName, payload) {{
     const st = p.status?.type;
     if (st === "idle") {{
       turnOpen.delete(sid);
+      recentDispatch.delete(`session.status\u0000${{sid}}\u0000busy`);
     }} else if (st === "busy") {{
       if (!turnOpen.has(sid)) {{
-        // 明确开始新回合才解除取消标记：既压住迟到 idle，也不吞下轮正常完成。
+        // 明确开始新回合才解除取消标记，并取消上一回合残留的终态重试：
+        // 既压住迟到 idle，也不吞下轮正常完成，且旧终态重试不会误杀新回合。
+        cancelPendingTerminal(sid);
         recentAbort.delete(sid);
-        recentDispatch.delete(`session.idle\u0000${{sid}}`);
+        recentDispatch.delete(`session.idle\u0000${{sid}}\u0000`);
+        recentDispatch.delete(`session.status\u0000${{sid}}\u0000idle`);
+        recentDispatch.delete(`session.error\u0000${{sid}}\u0000abort`);
+        recentDispatch.delete(`session.error\u0000${{sid}}\u0000error`);
         turnOpen.add(sid);
         capBounded(turnOpen, 500);
         await post("activity", {{ sessionID: sid, cwd, is_subagent: sub }});
@@ -242,7 +334,12 @@ async function handle(eventName, payload) {{
     }} else if (st === "retry") {{
       // 模型调用失败重试：不当新回合（无工具心跳会让回合数虚高），也不能完全
       // 静默——长重试会被 daemon 的心跳判死误报「意外终止」。落一条工具级失败
-      // （中性色入事件流、会话保持运行中、不通知），回合保持开档
+      // （中性色入事件流、会话保持运行中、不通知），回合保持开档；
+      // 同时取消残留的旧终态重试、清除取消标记与旧 idle 去抖，避免旧终态误发或新 idle 被吞。
+      cancelPendingTerminal(sid);
+      recentAbort.delete(sid);
+      recentDispatch.delete(`session.idle\u0000${{sid}}\u0000`);
+      recentDispatch.delete(`session.status\u0000${{sid}}\u0000idle`);
       turnOpen.add(sid);
       await post("tool_failed", {{ sessionID: sid, cwd, is_subagent: sub, message: p.status?.message ?? "模型调用重试中" }});
     }}
@@ -651,18 +748,22 @@ mod tests {
         );
     }
 
-    /// §2.14a：(eventName, sid) 200ms 去抖——通用 event 回调与逐事件键双派发时
-    /// 同一事件 POST 两次且每次 id 都是新的，绕过 daemon 去重 → 双通知
+    /// §2.14a：(eventName, sid, detail) 200ms 去抖——通用 event 回调与逐事件键双派发时
+    /// 同一事件 POST 两次且每次 id 都是新的，绕过 daemon 去重 → 双通知；
+    /// 同时把状态/部件细节纳入去抖键，防止 idle → busy 快速切换被误杀。
     #[test]
     fn generated_plugin_dedupes_dual_channel_dispatch() {
         let js = plugin_js(1234, "tok");
-        assert!(js.contains("function isDuplicateDispatch(eventName, sid)"), "{js}");
-        assert!(js.contains("recentDispatch"), "去抖要有按 (事件名, 会话) 的时间戳表");
+        assert!(js.contains("function isDuplicateDispatch(eventName, sid, detail = \"\")"), "{js}");
+        assert!(js.contains("recentDispatch"), "去抖要有按 (事件名, 会话, 细节) 的时间戳表");
         assert!(js.contains("now - prev < 200"), "去抖窗 200ms");
         // 去抖必须在 handle 入口（sid 解析后）生效，而不是只挡某一条通道
         let handle_body = js.split("async function handle(eventName, payload)").nth(1).unwrap_or("");
         let head = handle_body.split("session.error").next().unwrap_or("");
-        assert!(head.contains("isDuplicateDispatch(eventName, sid)"), "去抖要在 handle 入口: {head}");
+        assert!(
+            head.contains("isDuplicateDispatch(eventName, sid, dispatchDetail(eventName, p))"),
+            "去抖要在 handle 入口并携带状态细节: {head}"
+        );
     }
 
     /// §2.14b：permission.updated 带终局 status/state（approved/granted/denied/…）

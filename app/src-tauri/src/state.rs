@@ -319,6 +319,44 @@ pub struct StartupWarning {
     pub informational: bool,
 }
 
+/// 入队时的推送渠道快照：只记录当时已启用且地址非空的渠道配置。
+/// 派发时与当前配置比对——窗口期内关闭、改地址/方法/模板，或原本关闭后来才开启的渠道，
+/// 一律不接收这条旧通知，避免隐私串发到新接收方。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BoundChannels {
+    bark: Option<bark_core::config::BarkChannelConfig>,
+    webhook: Option<bark_core::config::WebhookChannelConfig>,
+}
+
+impl BoundChannels {
+    fn capture(channels: &bark_core::ChannelsConfig) -> Self {
+        Self {
+            bark: channels.bark.clone().filter(|c| c.enabled && !c.url.trim().is_empty()),
+            webhook: channels.webhook.clone().filter(|c| c.enabled && !c.url.trim().is_empty()),
+        }
+    }
+}
+
+/// 将新事件合入已有 pending 或按新渠道快照重建条目。
+/// 返回 `true` 表示写入了新一代条目（需要起新定时器）；`false` 表示并入了同快照旧条目。
+/// 当聚合窗口内渠道配置发生变化时，绝不把新事件并入旧快照——否则派发时会把新事件连同旧事件一起丢弃。
+fn merge_or_replace_pending(
+    pending: &mut HashMap<String, PendingNotify>,
+    key: &str,
+    notification: Notification,
+    seq: u64,
+    bound: BoundChannels,
+) -> bool {
+    if let Some(p) = pending.get_mut(key) {
+        if p.bound == bound {
+            p.merged += 1;
+            return false;
+        }
+    }
+    pending.insert(key.to_string(), PendingNotify { notification, merged: 0, seq, bound });
+    true
+}
+
 /// 聚合窗内的一条待发通知。
 ///
 /// `seq` 是派发世代号（§2.3）：条目由哪一代定时器负责派发，就带那一代的编号。
@@ -329,10 +367,22 @@ struct PendingNotify {
     notification: Notification,
     merged: u32,
     seq: u64,
+    bound: BoundChannels,
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(config: BarkConfig, config_path: std::path::PathBuf) -> Arc<Self> {
+        Self::new_with_config_error(config, config_path, None)
+    }
+
+    /// 带启动配置错误构造状态：配置损坏时不得按默认配置开启用量库/采集，
+    /// 避免原本已关闭用量统计的用户在配置损坏后被动扫描本机历史。
+    pub fn new_with_config_error(
+        config: BarkConfig,
+        config_path: std::path::PathBuf,
+        config_error: Option<String>,
+    ) -> Arc<Self> {
         let server_port = config.server.port;
         let server_token = config.server.token.clone();
         let lang = config.language.resolve();
@@ -345,7 +395,7 @@ impl AppState {
             .map(|d| d.join("usage.sqlite3"))
             .unwrap_or_else(|_| std::env::temp_dir().join("agent-bark-usage.sqlite3"));
         let usage = crate::usage_store::UsageStore::new(usage_path);
-        usage.set_enabled(config.token_monitor.enabled);
+        usage.set_enabled(config_error.is_none() && config.token_monitor.enabled);
         Arc::new(Self {
             config: RwLock::new(config),
             config_path,
@@ -353,7 +403,7 @@ impl AppState {
             usage_thread: Mutex::new(None),
             lang: RwLock::new(lang),
             config_write: Mutex::new(()),
-            config_error: Mutex::new(None),
+            config_error: Mutex::new(config_error),
             startup_warnings: Mutex::new(Vec::new()),
             server_error: Mutex::new(None),
             server_port,
@@ -454,10 +504,6 @@ impl AppState {
     /// 最近一次「该响却没响」的原因（诊断页展示）
     pub fn last_sound_skip(&self) -> Option<SoundSkipNote> {
         lock(&self.last_sound_skip).clone()
-    }
-
-    pub fn set_config_error(&self, err: Option<String>) {
-        *lock(&self.config_error) = err;
     }
 
     pub fn config_error(&self) -> Option<String> {
@@ -690,10 +736,14 @@ pub async fn run_pipeline(mut rx: mpsc::Receiver<NormalizedEvent>, app: AppHandl
             continue;
         }
 
-        // 5. 免打扰
-        let (quiet, window_ms) = {
+        // 5. 免打扰 + 入队时绑定渠道快照（窗口期内切换/新开的渠道不得收到旧通知）
+        let (quiet, window_ms, bound) = {
             let cfg = read(&state.config);
-            (in_quiet_hours(&cfg.rules.quiet_hours), cfg.rules.aggregate_window_ms)
+            (
+                in_quiet_hours(&cfg.rules.quiet_hours),
+                cfg.rules.aggregate_window_ms,
+                BoundChannels::capture(&cfg.channels),
+            )
         };
         if quiet {
             tracing::info!(agent = %event.agent, "quiet hours, skip notify");
@@ -735,14 +785,14 @@ pub async fn run_pipeline(mut rx: mpsc::Receiver<NormalizedEvent>, app: AppHandl
                 NotifyAction::Merge => {
                     // 记录保持：每次落点都刷新（压制只对 watch 型生效，见 notify_action）
                     lock(&state.recent_notified).insert(key.clone(), Instant::now());
-                    if let Some(p) = pending.get_mut(&key) {
-                        p.merged += 1;
+                    // 渠道配置未变 → 并入旧条目；若等待期内切过渠道 → 用新快照重建条目并起新定时器
+                    if !merge_or_replace_pending(&mut pending, &key, notification, seq, bound) {
+                        continue;
                     }
-                    continue;
                 }
                 NotifyAction::Enqueue => {
                     lock(&state.recent_notified).insert(key.clone(), Instant::now());
-                    pending.insert(key.clone(), PendingNotify { notification, merged: 0, seq });
+                    pending.insert(key.clone(), PendingNotify { notification, merged: 0, seq, bound });
                 }
             }
         }
@@ -766,7 +816,7 @@ pub async fn run_pipeline(mut rx: mpsc::Receiver<NormalizedEvent>, app: AppHandl
                 if p.merged > 0 {
                     p.notification.body = append_merged_note(p.notification.body, p.merged, state2.lang());
                 }
-                dispatch(&state2, &p.notification).await;
+                dispatch(&state2, &p.notification, &p.bound).await;
             }
         });
     }
@@ -1814,23 +1864,38 @@ fn is_stale_replay(ev: &NormalizedEvent) -> bool {
     bark_core::now_millis().saturating_sub(ev.timestamp) > REPLAY_MAX_AGE_MS
 }
 
+/// 核对入队绑定的渠道快照与派发时的当前渠道配置：
+/// 仅当某渠道在入队时已启用、派发时仍启用、且目标配置（地址/方法/模板）未变化时才派发。
+fn resolve_dispatch_channels(
+    bound: &BoundChannels,
+    current: &bark_core::ChannelsConfig,
+) -> (Option<bark_core::config::BarkChannelConfig>, Option<bark_core::config::WebhookChannelConfig>) {
+    let cur = BoundChannels::capture(current);
+    let bark = match (&bound.bark, cur.bark) {
+        (Some(orig), Some(now)) if *orig == now => Some(now),
+        _ => None,
+    };
+    let webhook = match (&bound.webhook, cur.webhook) {
+        (Some(orig), Some(now)) if *orig == now => Some(now),
+        _ => None,
+    };
+    (bark, webhook)
+}
+
 /// 分发：Bark / Webhook（桌面 Toast 与系统提示音已下线，声音走状态音效）
-async fn dispatch(state: &Arc<AppState>, n: &Notification) {
+async fn dispatch(state: &Arc<AppState>, n: &Notification, bound: &BoundChannels) {
     // 静音 + 免打扰都在**派发时**复查（§2.5）：入聚合窗时未免打扰、到点已免打扰的
-    // 不再推送（聚合窗最长 10 分钟，跨过免打扰边界很常见）
-    let channels = {
+    // 不再推送（聚合窗最长 10 分钟，跨过免打扰边界很常见）；
+    // 同时复核入队时绑定的渠道配置，防止旧通知投向中途更换或中途启用的渠道。
+    let (bark, webhook) = {
         let cfg = read(&state.config);
         let quiet = in_quiet_hours(&cfg.rules.quiet_hours);
         if cfg.agent_disabled(&n.agent) || !dispatch_gate(state.is_muted(), quiet) {
             tracing::info!("muted / quiet hours at dispatch, skip");
             return;
         }
-        // 只 clone 渠道段（§4.3）：整份 BarkConfig 克隆在每条通知路径上都是纯浪费
-        cfg.channels.clone()
+        resolve_dispatch_channels(bound, &cfg.channels)
     };
-
-    let bark = channels.bark.filter(|c| c.enabled && !c.url.is_empty());
-    let webhook = channels.webhook.filter(|c| c.enabled && !c.url.is_empty());
 
     if bark.is_some() || webhook.is_some() {
         let n = n.clone();
@@ -3023,7 +3088,10 @@ mod tests {
         let key = "workbuddy|run_completed|s1".to_string();
         // 第一条：无 pending → 进聚合窗
         assert_eq!(notify_action(false, pending.contains_key(&key), false), NotifyAction::Enqueue);
-        pending.insert(key.clone(), PendingNotify { notification: notification("done"), merged: 0, seq: 1 });
+        pending.insert(
+            key.clone(),
+            PendingNotify { notification: notification("done"), merged: 0, seq: 1, bound: BoundChannels::default() },
+        );
         // 第二条（聚合窗内）：命中 pending → 合并计数，绝不丢
         assert_eq!(notify_action(false, pending.contains_key(&key), true), NotifyAction::Merge);
         pending.get_mut(&key).unwrap().merged += 1;
@@ -3067,9 +3135,15 @@ mod tests {
     fn flush_timer_only_claims_its_own_generation() {
         let mut pending: HashMap<String, PendingNotify> = HashMap::new();
         let key = "k".to_string();
-        pending.insert(key.clone(), PendingNotify { notification: notification("old"), merged: 0, seq: 1 });
+        pending.insert(
+            key.clone(),
+            PendingNotify { notification: notification("old"), merged: 0, seq: 1, bound: BoundChannels::default() },
+        );
         // 旧定时器到点前，同 key 的新一代条目已就位
-        pending.insert(key.clone(), PendingNotify { notification: notification("new"), merged: 0, seq: 2 });
+        pending.insert(
+            key.clone(),
+            PendingNotify { notification: notification("new"), merged: 0, seq: 2, bound: BoundChannels::default() },
+        );
         // 旧定时器（seq=1）认领失败，条目原样放回（新条目的聚合窗不被截断）
         assert!(claim_pending(&mut pending, &key, 1).is_none());
         assert_eq!(pending[&key].seq, 2, "条目必须原样放回");
@@ -3641,5 +3715,158 @@ mod tests {
             waits.preserve_wait(&fresh_abort),
         );
         assert!(sessions.is_empty(), "手动中止后会话必须立即释放");
+    }
+
+    #[test]
+    fn dispatch_channel_binding_blocks_switched_and_newly_enabled_targets() {
+        let wh_a = bark_core::WebhookChannelConfig {
+            enabled: true,
+            url: "http://127.0.0.1:9001/a".into(),
+            method: "POST".into(),
+            template: r#"{"event": "{event}"}"#.into(),
+        };
+        let wh_b = bark_core::WebhookChannelConfig {
+            url: "http://127.0.0.1:9002/b".into(),
+            ..wh_a.clone()
+        };
+        let wh_get = bark_core::WebhookChannelConfig {
+            method: "GET".into(),
+            ..wh_a.clone()
+        };
+        let wh_tpl = bark_core::WebhookChannelConfig {
+            template: r#"{"title": "{title}"}"#.into(),
+            ..wh_a.clone()
+        };
+        let bark_a = bark_core::config::BarkChannelConfig {
+            enabled: true,
+            url: "http://127.0.0.1:9003/bark-a".into(),
+        };
+
+        let at_enqueue = bark_core::ChannelsConfig {
+            bark: Some(bark_a.clone()),
+            webhook: Some(wh_a.clone()),
+        };
+        let bound = BoundChannels::capture(&at_enqueue);
+
+        // 1) 未变动：两路均正常派发
+        let (b, w) = resolve_dispatch_channels(&bound, &at_enqueue);
+        assert_eq!(b, Some(bark_a.clone()));
+        assert_eq!(w, Some(wh_a.clone()));
+
+        // 2) Webhook 换 URL / 换方法 / 换模板：仅取消 Webhook，未动的 Bark 照常派发
+        for changed in [wh_b.clone(), wh_get, wh_tpl] {
+            let cur = bark_core::ChannelsConfig {
+                bark: Some(bark_a.clone()),
+                webhook: Some(changed),
+            };
+            let (b, w) = resolve_dispatch_channels(&bound, &cur);
+            assert_eq!(b, Some(bark_a.clone()));
+            assert!(w.is_none(), "变更后的 Webhook 不得收到旧通知");
+        }
+
+        // 3) 窗口期内关闭渠道：取消该渠道派发
+        let disabled_cur = bark_core::ChannelsConfig {
+            bark: Some(bark_core::config::BarkChannelConfig { enabled: false, ..bark_a.clone() }),
+            webhook: Some(wh_a.clone()),
+        };
+        let (b, w) = resolve_dispatch_channels(&bound, &disabled_cur);
+        assert!(b.is_none());
+        assert_eq!(w, Some(wh_a.clone()));
+
+        // 4) 入队时原本关闭、窗口期内打开：新开的渠道不得收到旧通知
+        let bound_disabled = BoundChannels::capture(&bark_core::ChannelsConfig {
+            bark: None,
+            webhook: Some(bark_core::WebhookChannelConfig { enabled: false, ..wh_a.clone() }),
+        });
+        let enabled_now = bark_core::ChannelsConfig {
+            bark: Some(bark_a),
+            webhook: Some(wh_b.clone()),
+        };
+        let (b, w) = resolve_dispatch_channels(&bound_disabled, &enabled_now);
+        assert!(b.is_none());
+        assert!(w.is_none());
+
+        // 5) 仅含空白的 URL 视作未配置（与 commands.rs .trim() 口径一致）
+        let blank_bound = BoundChannels::capture(&bark_core::ChannelsConfig {
+            bark: Some(bark_core::config::BarkChannelConfig { enabled: true, url: "   ".into() }),
+            webhook: Some(bark_core::WebhookChannelConfig { url: " \t ".into(), ..wh_b.clone() }),
+        });
+        assert!(blank_bound.bark.is_none());
+        assert!(blank_bound.webhook.is_none());
+
+        // 6) 聚合窗内切换渠道后到达的新事件不得并入旧快照（否则新事件会被连带丢弃）
+        let mut pending: HashMap<String, PendingNotify> = HashMap::new();
+        let key = "claude-code|run_completed|s1";
+        let bound_a = BoundChannels::capture(&at_enqueue);
+        let cfg_b = bark_core::ChannelsConfig { bark: None, webhook: Some(wh_b.clone()) };
+        let bound_b = BoundChannels::capture(&cfg_b);
+        assert!(merge_or_replace_pending(&mut pending, key, notification("ev1-A"), 1, bound_a.clone()));
+        // 同快照合并：复用旧定时器（返回 false）
+        assert!(!merge_or_replace_pending(&mut pending, key, notification("ev1b-A"), 2, bound_a));
+        assert_eq!(pending[key].merged, 1);
+        // 渠道切到 B 后新事件到达：替换为新快照与新世代号（返回 true），旧定时器认领不到
+        assert!(merge_or_replace_pending(&mut pending, key, notification("ev2-B"), 3, bound_b));
+        assert!(claim_pending(&mut pending, key, 1).is_none(), "旧批次定时器不得抢发新事件");
+        let fresh = claim_pending(&mut pending, key, 3).expect("新批次定时器正常认领");
+        assert_eq!(fresh.notification.body, "ev2-B");
+        assert_eq!(fresh.merged, 0);
+        let (_, target_wh) = resolve_dispatch_channels(&fresh.bound, &cfg_b);
+        assert_eq!(target_wh, Some(wh_b), "切渠道后的新事件必须正常派发给新渠道");
+    }
+
+    #[tokio::test]
+    async fn dispatch_does_not_deliver_to_switched_or_newly_enabled_webhook_server() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn spawn_mock_receiver() -> (String, Arc<AtomicUsize>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits2 = hits.clone();
+            std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+                while std::time::Instant::now() < deadline {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        hits2.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            });
+            (format!("http://{addr}/hook"), hits)
+        }
+
+        let (url_a, hits_a) = spawn_mock_receiver();
+        let (url_b, hits_b) = spawn_mock_receiver();
+
+        // 场景 1：入队时指向接收端 A，等待期内换成接收端 B → B 绝不能收到旧消息
+        let mut cfg = BarkConfig::default();
+        cfg.channels.webhook = Some(bark_core::WebhookChannelConfig {
+            enabled: true,
+            url: url_a.clone(),
+            method: "POST".into(),
+            template: r#"{"event": "{event}"}"#.into(),
+        });
+        let state = AppState::new(cfg, std::path::PathBuf::from("config.json"));
+        let bound_a = BoundChannels::capture(&read(&state.config).channels);
+        write(&state.config).channels.webhook.as_mut().unwrap().url = url_b.clone();
+        dispatch(&state, &notification("from-project-A"), &bound_a).await;
+
+        // 场景 2：入队时渠道关闭，等待期内开启并指向接收端 B → B 绝不能收到旧消息
+        let bound_off = BoundChannels::capture(&bark_core::ChannelsConfig::default());
+        dispatch(&state, &notification("while-disabled"), &bound_off).await;
+
+        // 场景 3：入队时与派发时均为接收端 A（未变更）→ A 正常收到 1 条
+        write(&state.config).channels.webhook.as_mut().unwrap().url = url_a;
+        dispatch(&state, &notification("still-A"), &bound_a).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0, "切换后/中途开启的新接收端 B 不得收到旧事件");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1, "未变更的原接收端 A 应正常收到对应通知");
     }
 }

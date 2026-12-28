@@ -188,10 +188,9 @@ function isValidHhmm(s: string): boolean {
  * persist 与此同款约定）共用，成败都不再动「保存」按钮的文字
  * （旧版闪「保存中… / 已保存 ✓」，观感很差）。
  */
-async function persist(): Promise<boolean> {
-  if (!config.value) return false;
+async function persist(rules: BarkConfig["rules"]): Promise<boolean> {
   try {
-    await api.saveConfig({ rules: config.value.rules });
+    await api.saveConfig({ rules });
     return true;
   } catch (e) {
     toast(t("common.saveFailed", { error: String(e) }), "error");
@@ -234,10 +233,14 @@ async function save() {
       ...quietSegments.value.map((s) => `${s.start}-${s.end}`),
       ...quietUnrecognized.value,
     ];
-    if (await persist()) {
+    // 提交前拍下不可变快照：保存成功后只把本次实际提交值设为基线，
+    // 保存期间用户继续编辑时仍保持未保存提示。
+    const snapshot = formSnapshot();
+    const rulesPayload = JSON.parse(JSON.stringify(config.value.rules)) as BarkConfig["rules"];
+    if (await persist(rulesPayload)) {
       // 保存成功清空旧报错；本次校正提示（如果有）接着展示——值已按提示落盘
       errorMsg.value = aggNotice;
-      savedSnapshot.value = formSnapshot(); // 已落盘基线跟上，「未保存」提示消失
+      savedSnapshot.value = snapshot;
       toast(t("common.saved"));
     }
   } finally {

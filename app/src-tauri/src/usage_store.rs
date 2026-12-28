@@ -17,9 +17,17 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use serde::Serialize;
 
-/// 历史保留天数：超出的 day 在开库时清掉。一年足够覆盖「年度回顾」类诉求，
-/// 再长只是白占磁盘（单条记录约 100B，百万条也才 100MB 量级）。
+/// 历史保留天数：超出的 day 在开库、入库与定期巡检时过滤/清理。
+/// 一年足够覆盖「年度回顾」类诉求，再长只是白占磁盘。
 const RETENTION_DAYS: i64 = 365;
+
+/// 保留期的本地自然日下界（含当天共保留 RETENTION_DAYS 天，放宽 1 天容忍跨日边界）。
+fn retention_cutoff_day() -> String {
+    chrono::Local::now()
+        .checked_sub_signed(chrono::Duration::days(RETENTION_DAYS))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
 
 /// 一条用量增量（一次模型请求 / 一条带 usage 的消息）。
 /// input_new 一律为**不含缓存读取**的新输入：各源口径不同（ZCode input 含缓存
@@ -142,10 +150,7 @@ impl UsageStore {
              CREATE INDEX IF NOT EXISTS usage_record_day ON usage_record(day);
              CREATE INDEX IF NOT EXISTS usage_record_ts ON usage_record(ts);",
         )?;
-        let cutoff = chrono::Local::now()
-            .checked_sub_signed(chrono::Duration::days(RETENTION_DAYS))
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
+        let cutoff = retention_cutoff_day();
         conn.execute("DELETE FROM usage_record WHERE day < ?1", [&cutoff])?;
         // Qoder credit-only 行已无展示口径（token 页只统计 token）；幂等清理，
         // 删的都是无 token 的旧积分行。
@@ -159,7 +164,17 @@ impl UsageStore {
         Ok(conn)
     }
 
-    /// 批量幂等入库，返回**新增**条数（重读旧记录返回 0）。关闭态为 no-op。
+    /// 运行期定期清理超出保留期的记录（避免应用长期不重启时旧数据堆积）。
+    pub fn prune_expired(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = guard.as_ref() else { return };
+        let cutoff = retention_cutoff_day();
+        if let Err(e) = conn.execute("DELETE FROM usage_record WHERE day < ?1", [&cutoff]) {
+            tracing::warn!("用量过期记录清理失败: {e}");
+        }
+    }
+
+    /// 批量幂等入库，返回**新增**条数（重读旧记录或超出保留期的记录返回 0）。关闭态为 no-op。
     ///
     /// 整批走一个事务：首轮回补（如 TRAE 一次 4000+ 条历史调用）逐条提交要 8 秒，
     /// 单事务下是几十毫秒——后台采集线程不必长时间占着库。
@@ -167,6 +182,7 @@ impl UsageStore {
         if records.is_empty() {
             return 0;
         }
+        let cutoff = retention_cutoff_day();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = guard.as_mut() else { return 0 };
         let tx = match conn.transaction() {
@@ -194,6 +210,10 @@ impl UsageStore {
                 let day = chrono::DateTime::from_timestamp_millis(r.ts)
                     .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
                     .unwrap_or_default();
+                // 历史回补扫到早于保留期的旧日志时直接跳过，避免「开库清理→采集回写」
+                if day.is_empty() || day < cutoff {
+                    continue;
+                }
                 let params = rusqlite::params![
                     r.agent, r.record_id, r.session_id, r.ts, day, r.model,
                     r.input_new, r.cache_read, r.cache_write, r.output, r.reasoning, r.credits
@@ -450,6 +470,39 @@ mod tests {
         assert_eq!(rows[0].input_new, 5);
         assert_eq!(rows[1].hour, "11");
         assert_eq!(rows[1].output, 9);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_records_are_rejected_on_insert_and_pruned() {
+        let (s, dir) = store();
+        let old_ts = chrono::DateTime::parse_from_rfc3339("2022-01-15T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let recent_ts = chrono::Local::now().timestamp_millis();
+        // 回补同时包含过期记录与近期记录：只保留近期记录
+        assert_eq!(s.insert(&[rec("old", old_ts, 99, 0, 1), rec("cur", recent_ts, 10, 5, 2)]), 1);
+        let all = s.daily("2000-01-01", "2100-01-01");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].input_new, 10);
+
+        // 若库里原本就有过期行（如跨天长期运行），prune_expired 会清理掉
+        {
+            let guard = s.inner.lock().unwrap();
+            let conn = guard.as_ref().unwrap();
+            conn.execute(
+                "INSERT INTO usage_record (agent, record_id, session_id, ts, day, model, input_new)
+                 VALUES ('zcode', 'legacy', 's', ?1, '2022-01-15', 'm', 42)",
+                [old_ts],
+            )
+            .unwrap();
+        }
+        assert_eq!(s.daily("2000-01-01", "2100-01-01").len(), 2);
+        s.prune_expired();
+        let after = s.daily("2000-01-01", "2100-01-01");
+        assert_eq!(after.len(), 1);
+        assert!(after[0].day >= retention_cutoff_day());
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

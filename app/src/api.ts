@@ -647,11 +647,11 @@ export const api = {
     agent: s.agent, sessionId: s.session_id,
     expectedStartedAt: s.started_at, expectedLastActivity: s.last_activity,
   }),
-  /// 渠道测试：url / template 传 null 表示用已落盘配置；非 null 用传入值——
-  /// 「测试」测的应当是**当前表单里未保存的输入**（bark 传 url，webhook 传 url+template），
-  /// 否则新填的地址没保存就点测试，发去的还是旧地址（见 code-review §1.14）
-  testChannel: (channel: string, url: string | null, template: string | null) =>
-    invoke<void>("test_channel", { channel, url, template }),
+  /// 渠道测试：url / template / method 传 null 表示用已落盘配置；非 null 用传入值——
+  /// 「测试」测的应当是**当前表单里未保存的输入**（bark 传 url，webhook 传 url+template+method），
+  /// 否则新填的地址或刚切换的请求方式没保存就点测试，发去的还是旧配置
+  testChannel: (channel: string, url: string | null, template: string | null, method: string | null = null) =>
+    invoke<void>("test_channel", { channel, url, template, method }),
   /// 「通知」页「声音」的测试按钮：立即把选定音效播放若干次
   testSound: (effect: string, customPath: string | null) =>
     invoke<void>("test_sound", { effect, customPath }),

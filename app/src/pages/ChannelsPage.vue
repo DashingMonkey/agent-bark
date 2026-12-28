@@ -14,8 +14,10 @@ const TEMPLATE_PLACEHOLDERS = "{title} {body} {agent} {event} {project}";
 
 const config = ref<BarkConfig | null>(null);
 const saving = ref(false);
-const testing = ref<string | null>(null);
+const testing = reactive<Record<string, boolean>>({});
 const testResult = reactive<Record<string, { ok: boolean; text: string }>>({});
+/** 各渠道的表单/测试版本：在途测试返回时若用户已编辑过对应渠道或发起了新测试，丢弃旧结果 */
+const testSeq: Record<string, number> = {};
 const loadError = ref("");
 
 // ---- 未保存提示（URL / 模板只在「保存」时落盘；页面被 KeepAlive 保活，切页不丢但也不落盘）----
@@ -45,9 +47,13 @@ onMounted(load);
 async function save() {
   if (!config.value) return;
   saving.value = true;
+  // 提交前拍下不可变快照：保存成功后只把本次实际落盘的值设为基线，
+  // 避免保存期间的新编辑被误标为已保存（dirty 必须继续保持 true）。
+  const snapshot = JSON.stringify(config.value.channels);
+  const payload = JSON.parse(snapshot) as BarkConfig["channels"];
   try {
-    await api.saveConfig({ channels: config.value.channels });
-    savedSnapshot.value = JSON.stringify(config.value.channels); // 基线跟上，「未保存」提示消失
+    await api.saveConfig({ channels: payload });
+    savedSnapshot.value = snapshot;
     toast(t("common.saved"));
   } catch (e) {
     toast(t("common.saveFailed", { error: String(e) }), "error");
@@ -57,30 +63,38 @@ async function save() {
 }
 
 async function test(channel: string) {
-  testing.value = channel;
+  const seq = (testSeq[channel] = (testSeq[channel] ?? 0) + 1);
+  testing[channel] = true;
   try {
-    // 测的是**当前表单里的输入**（含未保存的改动）：null 表示这一项没动、用已落盘配置。
-    // 旧实现只传渠道名，后端拿的是落盘的旧地址——新填 URL 没保存就点测试，发去的还是旧地址
+    // 测的是**当前表单里的输入**（含未保存的 URL / 请求方式 / 模板）：
+    // null 表示这一项没动、用已落盘配置。
     if (channel === "bark") {
-      await api.testChannel("bark", config.value?.channels.bark?.url ?? null, null);
+      await api.testChannel("bark", config.value?.channels.bark?.url ?? null, null, null);
     } else {
       await api.testChannel(
         "webhook",
         config.value?.channels.webhook?.url ?? null,
         config.value?.channels.webhook?.template ?? null,
+        config.value?.channels.webhook?.method ?? null,
       );
     }
+    if (testSeq[channel] !== seq) return;
     testResult[channel] = { ok: true, text: t("channels.testSent") };
   } catch (e) {
+    if (testSeq[channel] !== seq) return;
     testResult[channel] = { ok: false, text: t("channels.testFailed", { error: String(e) }) };
   } finally {
-    testing.value = null;
+    if (testSeq[channel] === seq) {
+      testing[channel] = false;
+    }
   }
 }
 
-/** URL / 模板（等请求要素）一变，上一次的测试结果就过期了：立即清掉，别挂着误导 */
+/** URL / 方法 / 模板一变，上一次及在途的测试结果立即作废，防止旧响应写回新地址下方 */
 function invalidateTest(channel: string) {
+  testSeq[channel] = (testSeq[channel] ?? 0) + 1;
   delete testResult[channel];
+  testing[channel] = false;
 }
 
 // 仅在用户与渠道交互（聚焦输入框 / 输入 / 切换开关 / 改选项）时创建对象
@@ -170,7 +184,7 @@ function setWebhookTemplate(template: string) {
               <input type="checkbox" :checked="!!config.channels.bark?.enabled" @change="setBarkEnabled(($event.target as HTMLInputElement).checked)" />
               <span class="track"></span>
             </label>
-            <button class="ghost" :disabled="testing === 'bark' || !config.channels.bark?.url" @click="test('bark')">{{ $t("common.test") }}</button>
+            <button class="ghost" :disabled="testing.bark || !config.channels.bark?.url" @click="test('bark')">{{ $t("common.test") }}</button>
           </div>
         </div>
         <div class="form-rows">
@@ -201,7 +215,7 @@ function setWebhookTemplate(template: string) {
               <input type="checkbox" :checked="!!config.channels.webhook?.enabled" @change="setWebhookEnabled(($event.target as HTMLInputElement).checked)" />
               <span class="track"></span>
             </label>
-            <button class="ghost" :disabled="testing === 'webhook' || !config.channels.webhook?.url" @click="test('webhook')">{{ $t("common.test") }}</button>
+            <button class="ghost" :disabled="testing.webhook || !config.channels.webhook?.url" @click="test('webhook')">{{ $t("common.test") }}</button>
           </div>
         </div>
         <div class="form-rows">

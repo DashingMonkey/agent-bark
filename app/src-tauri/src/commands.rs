@@ -192,6 +192,52 @@ fn ensure_config_writable(state: &Arc<AppState>) -> Result<(), String> {
     }
 }
 
+/// 格式化保存配置失败后的接入回滚反馈：区分无改动、回滚成功与回滚失败，不谎报「已回滚」。
+fn format_agent_save_error(
+    lang: bark_core::Lang,
+    save_err: &str,
+    rollback: Option<Result<(), String>>,
+) -> String {
+    match rollback {
+        None => tr(
+            lang,
+            format!("配置保存失败: {save_err}"),
+            format!("Failed to save config: {save_err}"),
+        ),
+        Some(Ok(())) => tr(
+            lang,
+            format!("配置保存失败，已回滚接入改动: {save_err}"),
+            format!("Failed to save config; integration changes were rolled back: {save_err}"),
+        ),
+        Some(Err(rb_err)) => tr(
+            lang,
+            format!("配置保存失败（{save_err}），且回滚接入改动失败（{rb_err}），宿主状态可能与开关不一致，请重新扫描并同步"),
+            format!("Failed to save config ({save_err}), and rolling back integration changes also failed ({rb_err}); host state may be out of sync — please rescan and retry"),
+        ),
+    }
+}
+
+/// 校验 Webhook JSON 模板（不含敏感正文），面向 UI 返回本地化报错。
+fn validate_webhook_template_for_ui(template: &str, lang: bark_core::Lang) -> Result<(), String> {
+    bark_channels::validate_webhook_template(template).map_err(|_| {
+        tr(
+            lang,
+            "Webhook JSON 模板无效：请检查 JSON 语法，并确保占位符放在字符串引号内（非 GET 方法不能为空）",
+            "Invalid Webhook JSON template: check the JSON syntax and ensure placeholders are inside quoted strings (cannot be empty for non-GET methods)",
+        )
+    })
+}
+
+/// 保存渠道分区时校验 Webhook 模板：仅对非 GET 且已启用或已填写模板的配置生效。
+fn validate_channels_config(channels: &ChannelsConfig, lang: bark_core::Lang) -> Result<(), String> {
+    if let Some(w) = channels.webhook.as_ref() {
+        if !w.method.eq_ignore_ascii_case("GET") && (w.enabled || !w.template.trim().is_empty()) {
+            validate_webhook_template_for_ui(&w.template, lang)?;
+        }
+    }
+    Ok(())
+}
+
 /// set_agent_enabled 的阻塞实现（见上）
 fn set_agent_enabled_blocking(
     app: AppHandle,
@@ -208,6 +254,7 @@ fn set_agent_enabled_blocking(
 
     let mut hint: Option<String> = None;
     let mut wrote_hook = false;
+    let mut removed_hook = false;
 
     if let Some(adapter) = registry::find_hook_adapter(agent) {
         if enabled {
@@ -230,6 +277,7 @@ fn set_agent_enabled_blocking(
                 backup: true,
             };
             adapter.unregister(&mut ctx).map_err(|e| format!("{e:#}"))?;
+            removed_hook = true;
             // 插件型（DSH / OpenCode）：删除的只是磁盘上的插件与登记，宿主进程里
             // 已加载的那份仍在内存中继续上报，必须提示用户重启宿主才彻底停止
             // （在此之前 daemon 会按开关忽略该 agent 的事件）。
@@ -278,26 +326,39 @@ fn set_agent_enabled_blocking(
         let mut next = crate::state::read(&state.config).clone();
         next.set_agent_enabled(&kind, enabled);
         if let Err(e) = next.save(&state.config_path) {
-            // 回滚刚写入的 hook，避免状态不一致。
-            // exe_path 必须传真实路径：adapter 的 verify/unregister 用它定位我们的条目，
-            // 传空串会定位不到，回滚就成了空操作。
-            if wrote_hook {
-                if let Some(adapter) = registry::find_hook_adapter(agent) {
-                    let mut ctx = InstallCtx {
-                        exe_path: std::env::current_exe()
+            // 按实际修改方向尝试回滚，并如实向界面汇报回滚成败：
+            // 启用失败 → unregister；关闭失败 → 重新 register；无 hook 改动（监控型）不称已回滚。
+            let rollback = if wrote_hook || removed_hook {
+                let (port, token) = {
+                    let cfg = crate::state::read(&state.config);
+                    (cfg.server.port, cfg.server.token.clone())
+                };
+                match registry::find_hook_adapter(agent) {
+                    Some(adapter) if wrote_hook => {
+                        let exe = std::env::current_exe()
                             .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        dry_run: false,
-                        backup: false,
-                    };
-                    let _ = adapter.unregister(&mut ctx);
+                            .unwrap_or_default();
+                        let mut ctx = InstallCtx { exe_path: exe, dry_run: false, backup: false };
+                        Some(adapter.unregister(&mut ctx).map_err(|re| format!("{re:#}")))
+                    }
+                    Some(adapter) => match std::env::current_exe() {
+                        Ok(p) => {
+                            let ctx = RegisterCtx {
+                                exe_path: p.to_string_lossy().into_owned(),
+                                port,
+                                token,
+                                lang,
+                            };
+                            Some(adapter.register(&ctx).map_err(|re| format!("{re:#}")))
+                        }
+                        Err(ee) => Some(Err(ee.to_string())),
+                    },
+                    None => None,
                 }
-            }
-            return Err(tr(
-                lang,
-                format!("配置保存失败，已回滚接入改动: {e:#}"),
-                format!("Failed to save config; integration changes were rolled back: {e:#}"),
-            ));
+            } else {
+                None
+            };
+            return Err(format_agent_save_error(lang, &format!("{e:#}"), rollback));
         }
         *crate::state::write(&state.config) = next;
     }
@@ -413,12 +474,16 @@ pub async fn save_config(
         // 与接入开关、悬浮窗位置等写盘串行，锁在副作用之前释放。
         let language_changed;
         let token_monitor_changed;
+        let saving_channels = config.channels.is_some();
         {
             let _write_guard = crate::state::lock(&state.config_write);
             let mut incoming = crate::state::read(&state.config).clone();
             let old_lang = incoming.language;
             let old_tm = incoming.token_monitor.enabled;
             config.apply(&mut incoming);
+            if saving_channels {
+                validate_channels_config(&incoming.channels, state.lang())?;
+            }
             language_changed = incoming.language != old_lang;
             token_monitor_changed = incoming.token_monitor.enabled != old_tm;
             // 先落盘（不持配置读写锁本体），再原子替换内存值：
@@ -870,16 +935,22 @@ enum TestTarget {
 ///   **空串视同 None** 回退落盘配置（表单把「清空」序列化成 ""）；
 /// - `template`：`Some` 用传入值；`None` 回退落盘配置的 template，再回退默认模板
 ///   （漏配 template 发空 body 会被服务端 4xx）；
-/// - 两者都 `None` = 用已落盘配置（旧行为）。
+/// - `method`：`Some(非空)` 用传入值构造本次请求方法（未保存切换 GET/POST 直接测试）；
+///   `None` / 空串回退落盘配置；
+/// - 全部 `None` = 用已落盘配置（旧行为）。
 /// 测试发送不受 `enabled` 开关影响（点「测试」就是要发一条看看）。
 fn resolve_test_target(
     channel: &str,
     saved: &ChannelsConfig,
     url: Option<String>,
     template: Option<String>,
+    method: Option<String>,
     lang: bark_core::Lang,
 ) -> Result<TestTarget, String> {
     let url = url.filter(|u| !u.trim().is_empty());
+    let method = method
+        .map(|m| m.trim().to_uppercase())
+        .filter(|m| !m.is_empty());
     match channel {
         "bark" => {
             let saved = saved.bark.clone().unwrap_or_default();
@@ -895,6 +966,7 @@ fn resolve_test_target(
             if url.trim().is_empty() {
                 return Err(tr(lang, "Webhook 未配置", "Webhook is not configured"));
             }
+            let method = method.unwrap_or(saved.method);
             let template = template.unwrap_or_else(|| {
                 if saved.template.trim().is_empty() {
                     WebhookChannelConfig::default().template
@@ -902,10 +974,13 @@ fn resolve_test_target(
                     saved.template
                 }
             });
+            if !method.eq_ignore_ascii_case("GET") {
+                validate_webhook_template_for_ui(&template, lang)?;
+            }
             Ok(TestTarget::Webhook(WebhookChannelConfig {
                 enabled: true,
                 url,
-                method: saved.method,
+                method,
                 template,
             }))
         }
@@ -914,7 +989,7 @@ fn resolve_test_target(
 }
 
 /// 渠道测试：发一条测试通知走指定渠道。
-/// `url`/`template` 的语义见 [`resolve_test_target`]（契约参数名 `{ channel, url, template }`）。
+/// `url`/`template`/`method` 的语义见 [`resolve_test_target`]。
 #[tauri::command]
 pub async fn test_channel(
     webview: Webview,
@@ -922,11 +997,12 @@ pub async fn test_channel(
     channel: String,
     url: Option<String>,
     template: Option<String>,
+    method: Option<String>,
 ) -> Result<(), String> {
     require_window(&webview, MAIN, state.lang())?;
     let lang = state.lang();
     let saved = crate::state::read(&state.config).channels.clone();
-    let target = resolve_test_target(&channel, &saved, url, template, lang)?;
+    let target = resolve_test_target(&channel, &saved, url, template, method, lang)?;
     let (title, body) = match lang {
         bark_core::Lang::Zh => ("agent-bark 测试通知".to_string(), format!("渠道 {channel} 工作正常")),
         bark_core::Lang::En => ("agent-bark Test Notification".to_string(), format!("Channel {channel} is working")),
@@ -1126,8 +1202,9 @@ mod tests {
         assert!(!label_allowed("main", WIDGET_ONLY) && !label_allowed("tray-menu", WIDGET_ONLY));
     }
 
-    /// §2.16 跨模块契约：test_channel 的 url/template 语义
-    /// （Some 用传入值构造本次配置；url 空串视同 None；template None 回退落盘→默认）
+    /// §2.16 跨模块契约：test_channel 的 url/template/method 语义
+    /// （Some 用传入值构造本次配置；url/method 空串视同 None；template None 回退落盘→默认；
+    /// 非 GET 方法下无效 JSON 模板直接拒发）
     #[test]
     fn test_target_uses_form_input_and_falls_back_to_saved() {
         let empty = ChannelsConfig::default();
@@ -1142,34 +1219,66 @@ mod tests {
         };
 
         // url Some（非空）= 测表单里未保存的新地址
-        let TestTarget::Bark(b) = resolve_test_target("bark", &saved, Some("https://new/bark".into()), None, Lang::Zh).unwrap() else {
+        let TestTarget::Bark(b) = resolve_test_target("bark", &saved, Some("https://new/bark".into()), None, None, Lang::Zh).unwrap() else {
             panic!("bark 渠道");
         };
         assert_eq!(b.url, "https://new/bark");
         // url 空串视同 None → 回退落盘配置
-        let TestTarget::Bark(b) = resolve_test_target("bark", &saved, Some("  ".into()), None, Lang::Zh).unwrap() else {
+        let TestTarget::Bark(b) = resolve_test_target("bark", &saved, Some("  ".into()), None, None, Lang::Zh).unwrap() else {
             panic!("bark 渠道");
         };
         assert_eq!(b.url, "https://old/bark");
         // 全 None = 用已落盘配置（旧行为）
-        let TestTarget::Bark(b) = resolve_test_target("bark", &saved, None, None, Lang::Zh).unwrap() else {
+        let TestTarget::Bark(b) = resolve_test_target("bark", &saved, None, None, None, Lang::Zh).unwrap() else {
             panic!("bark 渠道");
         };
         assert_eq!(b.url, "https://old/bark");
         // 都没配过 → 明确报「未配置」（zh 原文 + en 用例都钉住）
-        assert!(matches!(resolve_test_target("bark", &empty, None, None, Lang::Zh), Err(e) if e == "Bark 未配置"));
-        assert!(matches!(resolve_test_target("bark", &empty, None, None, Lang::En), Err(e) if e == "Bark is not configured"));
+        assert!(matches!(resolve_test_target("bark", &empty, None, None, None, Lang::Zh), Err(e) if e == "Bark 未配置"));
+        assert!(matches!(resolve_test_target("bark", &empty, None, None, None, Lang::En), Err(e) if e == "Bark is not configured"));
 
-        // template Some 用传入值；None 回退落盘 template；落盘为空再回退默认模板
-        let TestTarget::Webhook(w) =
-            resolve_test_target("webhook", &saved, Some("https://new/hook".into()), Some(r#"{"x": 1}"#.into()), Lang::Zh).unwrap()
-        else {
+        // template / method Some 用传入值；None 回退落盘值；落盘模板为空再回退默认模板
+        let TestTarget::Webhook(w) = resolve_test_target(
+            "webhook",
+            &saved,
+            Some("https://new/hook".into()),
+            Some(r#"{"x": 1}"#.into()),
+            None,
+            Lang::Zh,
+        )
+        .unwrap() else {
             panic!("webhook 渠道");
         };
         assert_eq!(w.url, "https://new/hook");
         assert_eq!(w.template, r#"{"x": 1}"#);
-        assert_eq!(w.method, "PUT", "契约不覆盖 method：沿用落盘值");
-        let TestTarget::Webhook(w) = resolve_test_target("webhook", &saved, None, None, Lang::Zh).unwrap() else {
+        assert_eq!(w.method, "PUT", "未传 method 时沿用落盘值");
+        // 表单切到未保存的 GET：直接用 GET 测试，且 GET 不要求合法 JSON 模板
+        let TestTarget::Webhook(w) = resolve_test_target(
+            "webhook",
+            &saved,
+            Some("https://new/hook".into()),
+            Some("{invalid".into()),
+            Some("get".into()),
+            Lang::Zh,
+        )
+        .unwrap() else {
+            panic!("webhook 渠道");
+        };
+        assert_eq!(w.method, "GET");
+        // 表单为 POST 且模板无效：直接拦截报错，不发送请求
+        assert!(
+            resolve_test_target(
+                "webhook",
+                &saved,
+                Some("https://new/hook".into()),
+                Some(r#"{"event": "{event}",}"#.into()),
+                Some("POST".into()),
+                Lang::Zh,
+            )
+            .is_err(),
+            "无效 POST 模板必须在测试时报错"
+        );
+        let TestTarget::Webhook(w) = resolve_test_target("webhook", &saved, None, None, None, Lang::Zh).unwrap() else {
             panic!("webhook 渠道");
         };
         assert_eq!(w.template, r#"{"t": "{title}"}"#);
@@ -1181,11 +1290,63 @@ mod tests {
             }),
             ..Default::default()
         };
-        let TestTarget::Webhook(w) = resolve_test_target("webhook", &cleared, None, None, Lang::Zh).unwrap() else {
+        let TestTarget::Webhook(w) = resolve_test_target("webhook", &cleared, None, None, None, Lang::Zh).unwrap() else {
             panic!("webhook 渠道");
         };
         assert_eq!(w.template, WebhookChannelConfig::default().template, "落盘 template 为空 → 默认模板");
-        assert!(resolve_test_target("nope", &saved, None, None, Lang::Zh).is_err(), "未知渠道报错");
+        assert!(resolve_test_target("nope", &saved, None, None, None, Lang::Zh).is_err(), "未知渠道报错");
+    }
+
+    #[test]
+    fn save_channels_rejects_invalid_post_template_and_allows_get() {
+        let bad_post = ChannelsConfig {
+            bark: None,
+            webhook: Some(WebhookChannelConfig {
+                enabled: true,
+                url: "https://example.com/hook".into(),
+                method: "POST".into(),
+                template: r#"{"event": "{event}",}"#.into(),
+            }),
+        };
+        assert!(validate_channels_config(&bad_post, Lang::Zh).is_err());
+
+        let get_cfg = ChannelsConfig {
+            bark: None,
+            webhook: Some(WebhookChannelConfig {
+                enabled: true,
+                url: "https://example.com/hook".into(),
+                method: "GET".into(),
+                template: "not-json".into(),
+            }),
+        };
+        assert!(validate_channels_config(&get_cfg, Lang::Zh).is_ok());
+
+        let disabled_empty = ChannelsConfig {
+            bark: None,
+            webhook: Some(WebhookChannelConfig {
+                enabled: false,
+                url: String::new(),
+                method: "POST".into(),
+                template: String::new(),
+            }),
+        };
+        assert!(validate_channels_config(&disabled_empty, Lang::Zh).is_ok());
+    }
+
+    #[test]
+    fn agent_save_error_reports_actual_rollback_outcome() {
+        let no_hook = format_agent_save_error(Lang::Zh, "disk full", None);
+        assert!(!no_hook.contains("已回滚"), "无 hook 改动不应称已回滚: {no_hook}");
+
+        let ok_rb = format_agent_save_error(Lang::Zh, "disk full", Some(Ok(())));
+        assert!(ok_rb.contains("已回滚"), "回滚成功应明确提示: {ok_rb}");
+
+        let bad_rb = format_agent_save_error(Lang::Zh, "disk full", Some(Err("permission denied".into())));
+        assert!(bad_rb.contains("回滚接入改动失败"), "回滚失败不能谎报已回滚: {bad_rb}");
+        assert!(bad_rb.contains("permission denied"));
+
+        let bad_rb_en = format_agent_save_error(Lang::En, "disk full", Some(Err("eacces".into())));
+        assert!(bad_rb_en.contains("rolling back integration changes also failed"));
     }
 
     #[test]

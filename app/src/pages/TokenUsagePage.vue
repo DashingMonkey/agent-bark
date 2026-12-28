@@ -50,30 +50,39 @@ function bounds(): [string, string] {
   const now = new Date();
   const to = dayStr(now);
   if (range.value === "today") return [to, to];
-  // 近一年 = 库内全部：保留期 365 天，更早的已在开库时清掉（usage_store）
-  if (range.value === "d365") return ["2000-01-01", to];
   const from = new Date(now);
-  from.setDate(from.getDate() - (range.value === "d7" ? 6 : 29));
+  // 近一年明确查本地当天及前 364 天，不依赖库内是否已清干净历史记录
+  const spanDays = range.value === "d7" ? 6 : range.value === "d30" ? 29 : 364;
+  from.setDate(from.getDate() - spanDays);
   return [dayStr(from), to];
 }
 
+/** 刷新序号：切区间与 30s 轮询可能并发在途，只允许最新请求更新统计、错误与加载态 */
+let refreshSeq = 0;
+
 async function refresh() {
+  const seq = ++refreshSeq;
+  const reqRange = range.value;
   const [from, to] = bounds();
   try {
     const [a, d, h] = await Promise.all([
       api.usageByAgent(from, to),
       api.usageDaily(from, to),
-      range.value === "today" ? api.usageHourly(from, to) : Promise.resolve([] as HourlyUsage[]),
+      reqRange === "today" ? api.usageHourly(from, to) : Promise.resolve([] as HourlyUsage[]),
     ]);
+    if (seq !== refreshSeq) return;
     agents.value = a;
     daily.value = d;
     hourly.value = h;
     loadError.value = "";
     asOf.value = new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
   } catch (e) {
+    if (seq !== refreshSeq) return;
     loadError.value = t("usage.loadFailed", { error: String(e) });
   } finally {
-    loadingRange.value = false;
+    if (seq === refreshSeq) {
+      loadingRange.value = false;
+    }
   }
 }
 
@@ -230,10 +239,19 @@ const chart = computed(() => {
       };
     });
   } else if (range.value === "d365") {
-    // 近一年 → 按月聚合：365 根日柱太密，月柱一眼看趋势
+    // 近一年 → 按月聚合：365 根日柱太密，月柱一眼看趋势。
+    // 窗口上限以当前月倒推 12 个月（共 ≤13 个月，完整覆盖本地前 364 天到今天），
+    // 聚合前直接过滤掉早于窗口的异常历史月份，既不把当月截出图表，也不因仅含旧月画出全 0 柱。
+    const now = new Date();
+    const curKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    const minStart = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+    const minStartKey = `${minStart.getFullYear()}-${String(minStart.getMonth() + 1).padStart(2, "0")}`;
+    const earliestAllowed = new Date(now.getFullYear(), now.getMonth() - 12, 1);
+    const earliestAllowedKey = `${earliestAllowed.getFullYear()}-${String(earliestAllowed.getMonth() + 1).padStart(2, "0")}`;
     const map = new Map<string, typeof zero>();
     for (const r of daily.value) {
       const k = r.day.slice(0, 7);
+      if (k < earliestAllowedKey) continue;
       const b = map.get(k) ?? { ...zero };
       b.input += r.input_new;
       b.cache += r.cache_read;
@@ -243,14 +261,9 @@ const chart = computed(() => {
     }
     const keys = [...map.keys()].sort();
     if (!keys.length) return null;
-    // 轴至少覆盖最近 6 个月（只有一个月数据时不孤柱）；数据更宽则随数据。
-    // 首末之间按月补零（保留期 ≤365 天，上限 14 个月）
-    const now = new Date();
-    const curKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-    const minStart = new Date(now.getFullYear(), now.getMonth() - 5, 1);
-    const minStartKey = `${minStart.getFullYear()}-${String(minStart.getMonth() + 1).padStart(2, "0")}`;
+    // 轴至少覆盖最近 6 个月（只有一个月数据时不孤柱）
     const startKey = keys[0] < minStartKey ? keys[0] : minStartKey;
-    const endKey = keys[keys.length - 1] > curKey ? keys[keys.length - 1] : curKey;
+    const endKey = curKey;
     const months: { month: string; input: number; cache: number; output: number; requests: number }[] = [];
     const cur = new Date(startKey + "-01T00:00:00");
     const end = new Date(endKey + "-01T00:00:00");

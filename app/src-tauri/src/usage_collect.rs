@@ -63,10 +63,14 @@ pub const NO_USAGE_SOURCE_AGENTS: &[&str] = &[
 /// 有采集器但只有条件源的 agent：Qoder 仅 custom endpoint 模型写 usage。
 pub const CONDITIONAL_USAGE_AGENTS: &[&str] = &["qoder"];
 
-/// 开关同步：停旧线程、按当前开关起新线程。启动与 save_config 都调它。
+/// 开关同步（幂等）：目标运行状态不变时复用现有线程和游标，
+/// 避免保存无关设置（语言、通知、光效等）时阻塞等待旧线程并触发全量历史重扫。
 pub fn sync(state: &Arc<AppState>) {
     let enabled = state.usage.is_enabled();
     let mut guard = lock(&state.usage_thread);
+    if enabled && guard.as_ref().is_some_and(|(_, handle)| !handle.is_finished()) {
+        return;
+    }
     if let Some((stop, handle)) = guard.take() {
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
@@ -123,6 +127,7 @@ fn run(state: Arc<AppState>, stop: Arc<AtomicBool>) {
         if now >= next_sweep {
             c.zcode_ts = 0;
             c.qoder_ts = 0;
+            state.usage.prune_expired();
             next_sweep = now + SWEEP;
         }
         std::thread::sleep(TICK);
@@ -934,6 +939,42 @@ mod tests {
         std::fs::write(&p, "x\n").unwrap(); // 截断 → 从头
         assert_eq!(tail_lines(&p, &mut cur), vec!["x"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_is_idempotent_when_already_running() {
+        let mut cfg = bark_core::BarkConfig::default();
+        cfg.token_monitor.enabled = true;
+        let state = crate::state::AppState::new(cfg, std::path::PathBuf::from("config.json"));
+        sync(&state);
+        let first_id = state
+            .usage_thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("启用态应启动采集线程")
+            .1
+            .thread()
+            .id();
+
+        // 重复调用（模拟保存语言/光效/通知等无关配置）必须复用现有线程，不重启、不丢游标
+        sync(&state);
+        sync(&state);
+        let second_id = state
+            .usage_thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("线程仍在运行")
+            .1
+            .thread()
+            .id();
+        assert_eq!(first_id, second_id, "目标运行状态未变时不得重启采集线程");
+
+        // 关闭开关时干净停掉线程
+        state.usage.set_enabled(false);
+        sync(&state);
+        assert!(state.usage_thread.lock().unwrap().is_none(), "关闭后应停止采集线程");
     }
 
     /// 真机冒烟：对本机实际数据源跑一轮采集（只读源、写临时库）。
